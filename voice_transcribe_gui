@@ -1,0 +1,12 @@
+#!/bin/bash
+# Wrapper to launch the Voice Transcribe GUI using the project's venv
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONUNBUFFERED=1
+
+# Add CUDA 12 libraries (for ctranslate2/faster-whisper)
+NVIDIA_LIBS="$SCRIPT_DIR/venv/lib/python3.14/site-packages/nvidia/cublas/lib"
+NVIDIA_LIBS="$NVIDIA_LIBS:$SCRIPT_DIR/venv/lib/python3.14/site-packages/nvidia/cuda_runtime/lib"
+NVIDIA_LIBS="$NVIDIA_LIBS:$SCRIPT_DIR/venv/lib/python3.14/site-packages/nvidia/cudnn/lib"
+export LD_LIBRARY_PATH="$NVIDIA_LIBS:$LD_LIBRARY_PATH"
+
+exec "$SCRIPT_DIR/venv/bin/python" -u "$SCRIPT_DIR/voice_transcribe_gui.py" "$@"

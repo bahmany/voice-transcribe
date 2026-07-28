@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Transcribe (AI)
+Name[fa]=پیاده‌سازی صوت (AI)
+Comment=Record voice, save MP3, real-time transcription with speaker diarization (English + Persian)
+Comment[fa]=ضبط صوت، ذخیره MP3، پیاده‌سازی هم‌زمان با تشخیص گوینده (انگلیسی و فارسی)
+Exec=/path/to/voice-transcribe/voice_transcribe_gui
+Path=/path/to/voice-transcribe
+Icon=voice-transcribe
+Terminal=false
+Categories=AudioVideo;Audio;Utility;Office;
+Keywords=voice;transcribe;speech;whisper;persian;farsi;subtitles;STT;mp3;record;realtime;diarization;speakers;

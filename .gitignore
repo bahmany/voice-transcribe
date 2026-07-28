@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environment (6+ GB, never commit)
+venv/
+.venv/
+env/
+
+# User secrets / config (never commit)
+.config/
+*.key
+*.pem
+api_key.txt
+hf_token.txt
+
+# Recordings & history (user data)
+recordings/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.opus
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# OS
+Thumbs.db
