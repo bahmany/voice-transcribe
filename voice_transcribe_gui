@@ -9,4 +9,10 @@ NVIDIA_LIBS="$NVIDIA_LIBS:$SCRIPT_DIR/venv/lib/python3.14/site-packages/nvidia/c
 NVIDIA_LIBS="$NVIDIA_LIBS:$SCRIPT_DIR/venv/lib/python3.14/site-packages/nvidia/cudnn/lib"
 export LD_LIBRARY_PATH="$NVIDIA_LIBS:$LD_LIBRARY_PATH"
 
+# Force light theme: disable KDE/Breeze dark theme integration
+export QT_QPA_PLATFORMTHEME=""
+export KDE_FULL_SESSION=""
+# Use Fusion style instead of Breeze
+export QT_STYLE_OVERRIDE="Fusion"
+
 exec "$SCRIPT_DIR/venv/bin/python" -u "$SCRIPT_DIR/voice_transcribe_gui.py" "$@"

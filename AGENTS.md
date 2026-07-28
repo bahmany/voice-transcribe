@@ -14,58 +14,55 @@ with a record button. **Real-time streaming** and **speaker diarization**
 Or double-click "Voice Transcribe (AI)" on the Desktop or in the application menu.
 
 ### GUI features
-- **Minimal light UI** — clean layout, collapsible settings (⚙ button, hidden
-  by default), output-dominant. Default window 720×680.
-- **Record button** — state machine: `● Record` (idle) → `■ Stop` (recording,
-  green) → `● New` (stopped, red). Click **New** to discard the current
-  recording and start fresh.
-- **Resume** — after stopping (standard mode), a `▶ Resume` button appears.
-  Click it to continue recording, appending to the same WAV (seamless
-  continuation). The timer keeps counting across resume segments.
-- **Loading indicator** — an animated spinner (`◌◐◓◑`) with live status text
-  appears whenever transcription / diarization / MP3 conversion is running,
-  so it's always clear when the app is busy.
-- **Timer** — shows recording duration (accumulated across resume segments)
+- **Minimal light UI** — forced white theme via Fusion style + explicit light
+  QPalette (no system dark theme override). Clean layout with only essential
+  controls visible. Default window 700×720.
+- **Record / Pause / Resume button** — single primary button with clear state
+  machine:
+  - `● Record` (idle, red) → click to start recording
+  - `⏸ Pause` (recording, green) → click to pause
+  - `▶ Resume` (paused, blue) → click to resume
+  - `● New Recording` (stopped, red) → click to discard and start fresh
+- **Stop button** — appears only while recording or paused (orange). Click to
+  finalize the recording. The recording is then auto-added to the file list.
+- **Live checkbox** — unchecked by default. When checked, enables real-time
+  streaming transcription (text appears as you speak). When paused in live
+  mode, the transcribed text so far remains visible in the output area.
+- **Timer** — shows recording duration (accumulated across pause/resume)
 - **Audio level meter** — thin bar under the record button
-- **MP3 saving** — recordings automatically saved as MP3 (via ffmpeg)
-- **Real-time streaming** — shows text as you speak (word-by-word) when checked.
-  **Off by default.**
-- **Speaker diarization** — identifies Speaker 1, Speaker 2, etc. when checked
-- **Speakers spin box** — set number of speakers (0 = auto-detect)
-- **Transcribe** — one button handles everything. After stopping a (non
-  real-time) recording, the recording is auto-added to the file list, so the
-  same `▶ Transcribe` button processes mic recordings and dropped files
-  together. No more duplicate "Transcribe Recording" button.
-- **Drop zone** — drag audio files anywhere on the window, or click the dashed
-  "Drop audio files here" area to browse. Empty-state hint hides once files
-  are added.
-- **Upload / Add** — add more files via the file dialog
-- **Transcribe** — transcribes all files in the list in **parallel**
-  (configurable "Parallel jobs" in Settings).
-  - Cloud backend: defaults to 4 parallel jobs (network-bound).
-  - Local GPU backend: forced to 1 parallel job (avoids VRAM contention).
-  - Each file's result is appended to the output with a `===== filename =====`
-    header, in completion order.
-  - Per-file status icons in the list: ⏳ queued · ▶ transcribing · 🎙 diarizing
-    · ✓ done · ✗ error/cancelled.
-  - Thin overall batch progress bar (appears only while a batch runs).
-  - **Cancel** button stops queued jobs (in-flight jobs finish gracefully).
-  - Whisper and pyannote models are **cached** across files in a batch, so they
-    load only once.
-  - Speaker diarization runs per-file (local backend) after transcription.
-- **Backend selection** — local Whisper (GPU) or OpenRouter cloud API
-- **Whisper model selection** — tiny/base/small/medium/large-v3/large-v3-turbo
-- **Language selection** — auto/en/fa/ar/fr/de/es/zh
-- **Translate to English** — translates non-English speech to English text
-- **Proxy field** — defaults to `127.0.0.1:3104`, used for API calls & model downloads
-- **Copy text** — copy transcription to clipboard
-- **Save MP3 As** — save recording to a custom location
-- **Save Text As** — save transcription to a text file
-- **Open Recordings** — open the recordings folder
+- **Loading indicator** — animated spinner with live status text appears
+  whenever transcription / diarization / MP3 conversion is running.
+- **MP3 saving** — recordings automatically saved as MP3 via ffmpeg in a
+  **background thread** (non-blocking UI).
+- **Transcribe Recorded button** — transcribes the current recording and/or
+  all files in the file list. Disabled until there's something to transcribe.
+- **Open Files button** — opens a file dialog to import audio files. Files
+  can also be drag-and-dropped anywhere on the window.
+- **File list** — shows imported/recorded files with per-file status icons:
+  ⏳ queued · ▶ transcribing · 🎙 diarizing · ✓ done · ✗ error/cancelled.
+  Visible only when files exist. Cancel/Remove/Clear buttons manage the list.
+- **Parallel batch transcription** — transcribes all files in parallel
+  (configurable in Advanced). Cloud: 4 jobs default. Local GPU: forced to 1.
+  Models are cached across files in a batch.
+- **Output text area** — dominant area showing transcription results. Each
+  file's result has a `===== filename =====` header.
+- **Bottom actions** — Copy, Save .txt, Save .mp3, Folder, Clear.
+- **Advanced panel** (⚙ button, hidden by default) — all advanced settings:
+  - Backend selection (local Whisper GPU / OpenRouter cloud API)
+  - Whisper model selection (tiny/base/small/medium/large-v3/large-v3-turbo)
+  - STT model selection (for cloud backend)
+  - Language selection (auto/en/fa/ar/fr/de/es/zh)
+  - Translate to English
+  - Speaker diarization + speakers spin box (0 = auto-detect)
+  - Parallel jobs
+  - Proxy field (defaults to `127.0.0.1:3104`)
+- **Multi-threaded** — all long operations run in background QThreads:
+  recording, real-time streaming, transcription, diarization, MP3 conversion.
+  UI never blocks.
 
 ## Real-time streaming
 
-When "Real-time streaming" is checked:
+When the "Live" checkbox is checked:
 - Audio is recorded continuously
 - **Adaptive VAD** detects natural speech pauses (silence) to segment utterances
 - Noise floor adapts to your microphone level automatically

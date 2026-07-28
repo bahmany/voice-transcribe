@@ -3,17 +3,15 @@
 Voice Transcribe GUI - A PyQt6 window for recording voice, saving MP3,
 and transcribing to text using local Whisper (GPU) or OpenRouter API.
 
-Features:
-  - Record button (click to start, click to stop)
-  - Saves recordings as MP3 (via ffmpeg)
-  - Transcribes to text (local faster-whisper on GPU, or OpenRouter STT API)
-  - REAL-TIME streaming: shows text as you speak (word-by-word)
-  - SPEAKER DIARIZATION: identifies multiple speakers (Speaker 1, Speaker 2, etc.)
-  - Proxy support (default: 127.0.0.1:3104) for API calls & model downloads
-  - English + Persian (Farsi) support
-  - Translate-to-English mode
-  - Copy transcription to clipboard
-  - Transcription history
+Minimal light UI:
+  - One Record / Pause / Resume button + a Stop button
+  - Live checkbox (off by default) for real-time streaming transcription
+  - Transcribe Recorded button
+  - Open Files button (import audio files)
+  - Large output text area
+  - All advanced settings (backend, model, language, diarize, proxy, etc.)
+    hidden behind an Advanced toggle
+  - All long operations run in background threads (multi-threaded)
 """
 
 import json
@@ -27,13 +25,12 @@ import tempfile
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QMutex
-from PyQt6.QtGui import QFont, QIcon, QTextCursor
+from PyQt6.QtGui import QFont, QIcon, QTextCursor, QPalette, QColor
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTextEdit, QComboBox, QCheckBox, QLineEdit,
-    QFileDialog, QMessageBox, QGroupBox, QFormLayout, QProgressBar,
-    QStatusBar, QSlider, QSpinBox, QTabWidget, QPlainTextEdit,
-    QListWidget, QListWidgetItem,
+    QFileDialog, QMessageBox, QFormLayout, QProgressBar,
+    QStatusBar, QSpinBox, QListWidget, QListWidgetItem,
 )
 
 # ---------------------------------------------------------------------------
@@ -64,37 +61,30 @@ CHANNELS = 1
 STT_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 DEFAULT_PROXY = "127.0.0.1:3104"
 
-# Audio file extensions accepted for upload / drag-and-drop
 AUDIO_EXTENSIONS = {
     ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".webm",
     ".aac", ".wma", ".aiff", ".aif", ".mp4", ".mov", ".mkv",
 }
 
-# Parallel file transcription defaults (cloud is network-bound -> more workers;
-# local is GPU-bound -> 1 to avoid VRAM contention)
 DEFAULT_PARALLEL_LOCAL = 1
 DEFAULT_PARALLEL_CLOUD = 4
 MAX_PARALLEL = 16
 
-# Default real-time streaming on launch (user requested OFF by default)
 DEFAULT_REALTIME_STREAMING = False
 
-# Real-time streaming settings
-# Use VAD-based utterance detection: wait for natural speech pauses
-REALTIME_POLL_SECONDS = 0.3          # how often to check for new audio
-REALTIME_MIN_UTTERANCE = 0.3         # min seconds of speech before transcribing
-REALTIME_MAX_UTTERANCE = 15.0        # max seconds before forcing a transcription
-REALTIME_SILENCE_DURATION = 0.7      # seconds of silence to mark utterance end
-REALTIME_PARTIAL_INTERVAL = 3.0      # show partial text every N seconds for long utterances
-REALTIME_BEAM_SIZE = 5               # beam size for real-time (accuracy)
+REALTIME_POLL_SECONDS = 0.3
+REALTIME_MIN_UTTERANCE = 0.3
+REALTIME_MAX_UTTERANCE = 15.0
+REALTIME_SILENCE_DURATION = 0.7
+REALTIME_PARTIAL_INTERVAL = 3.0
+REALTIME_BEAM_SIZE = 5
 REALTIME_VAD_PARAMETERS = {
-    "threshold": 0.5,                # VAD sensitivity (0-1, lower = more sensitive)
+    "threshold": 0.5,
     "min_silence_duration_ms": 500,
     "speech_pad_ms": 200,
 }
-# Adaptive noise floor tracking (mic levels vary greatly)
-REALTIME_NOISE_HISTORY_SECONDS = 3.0  # window for estimating noise floor
-REALTIME_NOISE_PERCENTILE = 10        # percentile for noise floor estimate
+REALTIME_NOISE_HISTORY_SECONDS = 3.0
+REALTIME_NOISE_PERCENTILE = 10
 
 
 def get_api_key() -> str:
@@ -125,18 +115,16 @@ def get_proxy_url(proxy_str: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Model caches — avoid reloading Whisper / pyannote for every file in a batch.
-# Protected by a mutex so they are safe for concurrent workers.
+# Model caches (mutex-protected for concurrent access)
 # ---------------------------------------------------------------------------
 
-_WHISPER_CACHE = {}        # key: (model_name, device, compute_type) -> WhisperModel
+_WHISPER_CACHE = {}
 _WHISPER_CACHE_LOCK = QMutex()
-_DIARIZE_PIPELINE_CACHE = {}   # key: hf_token -> Pipeline
+_DIARIZE_PIPELINE_CACHE = {}
 _DIARIZE_CACHE_LOCK = QMutex()
 
 
 def get_whisper_model(model_name: str, device: str, compute_type: str):
-    """Return a cached faster-whisper model, loading it on first use."""
     key = (model_name, device, compute_type)
     _WHISPER_CACHE_LOCK.lock()
     try:
@@ -150,7 +138,6 @@ def get_whisper_model(model_name: str, device: str, compute_type: str):
 
     _WHISPER_CACHE_LOCK.lock()
     try:
-        # Another thread may have loaded the same key in the meantime; keep one.
         if key in _WHISPER_CACHE:
             del model
             model = _WHISPER_CACHE[key]
@@ -162,7 +149,6 @@ def get_whisper_model(model_name: str, device: str, compute_type: str):
 
 
 def get_diarize_pipeline(hf_token: str):
-    """Return a cached pyannote speaker-diarization pipeline."""
     _DIARIZE_CACHE_LOCK.lock()
     try:
         if hf_token in _DIARIZE_PIPELINE_CACHE:
@@ -194,7 +180,6 @@ def get_diarize_pipeline(hf_token: str):
 
 
 def resolve_device_compute():
-    """Pick (device, compute_type) based on CUDA availability."""
     try:
         import ctranslate2
         if ctranslate2.get_cuda_device_count() > 0:
@@ -205,26 +190,38 @@ def resolve_device_compute():
 
 
 # ---------------------------------------------------------------------------
-# Recording thread (standard mode - records to WAV file)
+# Recording thread (standard mode) — supports pause / resume / stop
 # ---------------------------------------------------------------------------
 
 class RecordingThread(QThread):
     """Records audio from microphone in a background thread.
 
-    Supports resume: if `initial_wav` points to an existing WAV, its audio is
-    prepended to the new recording so the output is a continuous file.
+    Supports pause/resume: when paused, audio capture continues but frames
+    are discarded. When resumed, recording continues appending to the buffer.
     """
     level_update = pyqtSignal(float)
     error = pyqtSignal(str)
+    paused_state = pyqtSignal(bool)
 
-    def __init__(self, output_wav: str, initial_wav: str = None):
+    def __init__(self, output_wav: str):
         super().__init__()
         self.output_wav = output_wav
-        self.initial_wav = initial_wav
         self._stop = False
+        self._paused = False
 
     def stop(self):
         self._stop = True
+
+    def pause(self):
+        self._paused = True
+        self.paused_state.emit(True)
+
+    def resume(self):
+        self._paused = False
+        self.paused_state.emit(False)
+
+    def is_paused(self):
+        return self._paused
 
     def run(self):
         try:
@@ -234,23 +231,16 @@ class RecordingThread(QThread):
             self.error.emit(f"Missing audio library: {e}")
             return
 
-        # Load previously recorded audio (resume mode)
-        prior_audio = None
-        if self.initial_wav and os.path.exists(self.initial_wav):
-            try:
-                with wave.open(self.initial_wav, "rb") as rf:
-                    n = rf.getnframes()
-                    prior_audio = np.frombuffer(rf.readframes(n), dtype=np.int16)
-            except Exception:
-                prior_audio = None
-
         frames = []
 
         def callback(indata, frame_count, time_info, status):
-            if status:
-                pass
-            frames.append(indata.copy().flatten())
-            level = float(np.abs(indata).max()) / 32768.0
+            if self._stop:
+                return
+            if not self._paused:
+                frames.append(indata.copy().flatten())
+                level = float(np.abs(indata).max()) / 32768.0
+            else:
+                level = 0.0
             self.level_update.emit(level)
 
         try:
@@ -262,16 +252,11 @@ class RecordingThread(QThread):
             self.error.emit(f"Recording error: {e}")
             return
 
-        if not frames and prior_audio is None:
+        if not frames:
             self.error.emit("No audio captured. Check your microphone.")
             return
 
-        new_audio = np.concatenate(frames, axis=0) if frames else np.array([], dtype=np.int16)
-        if prior_audio is not None and len(prior_audio):
-            audio = np.concatenate([prior_audio, new_audio], axis=0)
-        else:
-            audio = new_audio
-
+        audio = np.concatenate(frames, axis=0)
         with wave.open(self.output_wav, "wb") as wf:
             wf.setnchannels(CHANNELS)
             wf.setsampwidth(2)
@@ -280,24 +265,17 @@ class RecordingThread(QThread):
 
 
 # ---------------------------------------------------------------------------
-# Real-time recording + streaming transcription thread
+# Real-time recording + streaming transcription thread — with pause support
 # ---------------------------------------------------------------------------
 
 class RealtimeStreamThread(QThread):
-    """Records audio and transcribes in real-time using VAD-based utterance detection.
-
-    Instead of transcribing fixed 2-second chunks (which cuts words and loses context),
-    this approach:
-    1. Accumulates audio continuously
-    2. Detects natural speech pauses (silence) using energy-based VAD
-    3. Transcribes complete utterances with beam_size=5 for accuracy
-    4. Passes previous transcription as initial_prompt for context continuity
-    5. Shows partial results for long utterances (>3s)
-    """
+    """Records audio and transcribes in real-time using VAD-based utterance
+    detection. Supports pause/resume."""
     level_update = pyqtSignal(float)
-    partial_text = pyqtSignal(str)    # incremental text as it's transcribed
+    partial_text = pyqtSignal(str)
     error = pyqtSignal(str)
-    finished_recording = pyqtSignal(str)  # path to saved WAV
+    finished_recording = pyqtSignal(str)
+    paused_state = pyqtSignal(bool)
 
     def __init__(self, output_wav: str, whisper_model: str, translate: bool,
                  language: str, proxy: str):
@@ -308,9 +286,21 @@ class RealtimeStreamThread(QThread):
         self.language = language if language and language != "auto" else None
         self.proxy = proxy
         self._stop = False
+        self._paused = False
 
     def stop(self):
         self._stop = True
+
+    def pause(self):
+        self._paused = True
+        self.paused_state.emit(True)
+
+    def resume(self):
+        self._paused = False
+        self.paused_state.emit(False)
+
+    def is_paused(self):
+        return self._paused
 
     def run(self):
         try:
@@ -320,7 +310,6 @@ class RealtimeStreamThread(QThread):
             self.error.emit(f"Missing audio library: {e}")
             return
 
-        # Set proxy for HuggingFace downloads
         if self.proxy:
             proxy_url = get_proxy_url(self.proxy)
             os.environ["HTTP_PROXY"] = proxy_url
@@ -328,7 +317,6 @@ class RealtimeStreamThread(QThread):
             os.environ["http_proxy"] = proxy_url
             os.environ["https_proxy"] = proxy_url
 
-        # Load Whisper model
         try:
             device, compute_type = resolve_device_compute()
             model = get_whisper_model(self.whisper_model, device, compute_type)
@@ -338,56 +326,42 @@ class RealtimeStreamThread(QThread):
             return
 
         all_frames = []
-        # Track total consumed samples from all_frames
         consumed_samples = 0
-        # Utterance buffer: accumulates audio for the current utterance
         utterance_buffer = np.array([], dtype=np.int16)
-        # Track silence for VAD
         silence_start = None
         utterance_start_time = None
         last_partial_time = 0
-        # Context: previous transcribed text (for initial_prompt)
         previous_text = ""
-        committed_parts = []  # finalized utterance texts
-        # Adaptive noise floor: rolling history of RMS values
-        rms_history = []  # list of (timestamp, rms) tuples
-        noise_floor = 0.002  # initial estimate, will adapt
+        committed_parts = []
+        rms_history = []
+        noise_floor = 0.002
 
         def compute_rms(audio_chunk):
-            """Compute RMS energy of audio chunk."""
             if len(audio_chunk) == 0:
                 return 0.0
             return float(np.sqrt(np.mean((audio_chunk.astype(np.float32) / 32768.0) ** 2)))
 
         def update_noise_floor(current_rms):
-            """Update adaptive noise floor from recent RMS history."""
             nonlocal noise_floor
             now = time.time()
             rms_history.append((now, current_rms))
-            # Remove old entries
             cutoff = now - REALTIME_NOISE_HISTORY_SECONDS
             while rms_history and rms_history[0][0] < cutoff:
                 rms_history.pop(0)
-            # Noise floor = low percentile of recent RMS (represents silence level)
             if len(rms_history) >= 5:
                 values = [r for _, r in rms_history]
                 noise_floor = max(float(np.percentile(values, REALTIME_NOISE_PERCENTILE)), 0.0005)
 
         def get_speech_threshold():
-            """Speech detection threshold (above this = speaking)."""
             return noise_floor * 3.0 + 0.001
 
         def get_silence_threshold():
-            """Silence detection threshold (below this = silence)."""
             return noise_floor * 1.5 + 0.0005
 
         def transcribe_utterance(audio_data):
-            """Transcribe an utterance and return the text."""
             nonlocal previous_text
             if len(audio_data) < int(SAMPLE_RATE * REALTIME_MIN_UTTERANCE):
                 return ""
-
-            # Write to temp WAV
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_wav = tmp.name
             try:
@@ -396,10 +370,7 @@ class RealtimeStreamThread(QThread):
                     wf.setsampwidth(2)
                     wf.setframerate(SAMPLE_RATE)
                     wf.writeframes(audio_data.tobytes())
-
-                # Use initial_prompt for context continuity
                 prompt = previous_text[-200:] if previous_text else None
-
                 segments, info = model.transcribe(
                     tmp_wav,
                     task=task,
@@ -416,7 +387,7 @@ class RealtimeStreamThread(QThread):
                 if text:
                     previous_text = (previous_text + " " + text).strip()
                 return text
-            except Exception as e:
+            except Exception:
                 return ""
             finally:
                 try:
@@ -425,9 +396,13 @@ class RealtimeStreamThread(QThread):
                     pass
 
         def callback(indata, frame_count, time_info, status):
-            # Flatten to 1D (sounddevice returns 2D for mono)
-            all_frames.append(indata.copy().flatten())
-            level = float(np.abs(indata).max()) / 32768.0
+            if self._stop:
+                return
+            if not self._paused:
+                all_frames.append(indata.copy().flatten())
+                level = float(np.abs(indata).max()) / 32768.0
+            else:
+                level = 0.0
             self.level_update.emit(level)
 
         try:
@@ -436,28 +411,27 @@ class RealtimeStreamThread(QThread):
                 while not self._stop:
                     time.sleep(REALTIME_POLL_SECONDS)
 
+                    if self._paused:
+                        # While paused, don't process audio but keep the loop alive
+                        continue
+
                     if not all_frames:
                         continue
 
-                    # Get all audio collected so far
                     current_audio = np.concatenate(all_frames, axis=0)
-                    # New samples since last consumption
                     new_samples = current_audio[consumed_samples:]
                     consumed_samples = len(current_audio)
 
                     if len(new_samples) == 0:
                         continue
 
-                    # Append new samples to utterance buffer
                     utterance_buffer = np.concatenate([utterance_buffer, new_samples])
 
-                    # Energy-based VAD: check if current tail is silence
                     tail_len = min(len(utterance_buffer), int(SAMPLE_RATE * 0.3))
                     tail = utterance_buffer[-tail_len:]
                     current_rms = compute_rms(tail)
                     update_noise_floor(current_rms)
 
-                    # Adaptive thresholds
                     speech_thresh = get_speech_threshold()
                     silence_thresh = get_silence_threshold()
                     is_silence = current_rms < silence_thresh
@@ -468,7 +442,6 @@ class RealtimeStreamThread(QThread):
                         if silence_start is None:
                             silence_start = time.time()
                         silence_elapsed = time.time() - silence_start
-                        # End of utterance: enough silence detected
                         if (silence_elapsed >= REALTIME_SILENCE_DURATION and
                                 utterance_duration >= REALTIME_MIN_UTTERANCE):
                             text = transcribe_utterance(utterance_buffer)
@@ -476,29 +449,21 @@ class RealtimeStreamThread(QThread):
                                 committed_parts.append(text)
                                 full_text = " ".join(committed_parts)
                                 self.partial_text.emit(full_text)
-                            # Reset utterance buffer
                             utterance_buffer = np.array([], dtype=np.int16)
                             silence_start = None
                             utterance_start_time = None
                     else:
-                        # Speaking - reset silence tracker
                         silence_start = None
                         if utterance_start_time is None:
                             utterance_start_time = time.time()
-
-                        # Partial transcription for long utterances
                         now = time.time()
                         if (utterance_duration > REALTIME_PARTIAL_INTERVAL and
                                 now - last_partial_time > REALTIME_PARTIAL_INTERVAL):
                             last_partial_time = now
-                            # Transcribe current buffer as partial
                             text = transcribe_utterance(utterance_buffer)
                             if text:
-                                # Show as partial (committed + current)
                                 full_text = " ".join(committed_parts + [text])
                                 self.partial_text.emit(full_text)
-
-                        # Force transcription if utterance is too long
                         if utterance_duration >= REALTIME_MAX_UTTERANCE:
                             text = transcribe_utterance(utterance_buffer)
                             if text:
@@ -513,13 +478,11 @@ class RealtimeStreamThread(QThread):
             self.error.emit(f"Recording error: {e}")
             return
         finally:
-            # Transcribe any remaining audio in buffer
             if len(utterance_buffer) >= int(SAMPLE_RATE * REALTIME_MIN_UTTERANCE):
                 text = transcribe_utterance(utterance_buffer)
                 if text:
                     committed_parts.append(text)
 
-            # Save the full recording
             if all_frames:
                 full_audio = np.concatenate(all_frames, axis=0)
                 with wave.open(self.output_wav, "wb") as wf:
@@ -528,7 +491,6 @@ class RealtimeStreamThread(QThread):
                     wf.setframerate(SAMPLE_RATE)
                     wf.writeframes(full_audio.tobytes())
 
-                # Emit final text
                 if committed_parts:
                     self.partial_text.emit(" ".join(committed_parts))
 
@@ -542,8 +504,7 @@ class RealtimeStreamThread(QThread):
 # ---------------------------------------------------------------------------
 
 class LocalTranscribeThread(QThread):
-    """Transcribes audio using local faster-whisper."""
-    finished = pyqtSignal(str, str, list)  # (text, language, segments)
+    finished = pyqtSignal(str, str, list)
     error = pyqtSignal(str)
     progress = pyqtSignal(str)
 
@@ -602,8 +563,7 @@ class LocalTranscribeThread(QThread):
 # ---------------------------------------------------------------------------
 
 class DiarizationThread(QThread):
-    """Runs pyannote.audio speaker diarization and maps to transcription segments."""
-    finished = pyqtSignal(str)   # formatted text with speaker labels
+    finished = pyqtSignal(str)
     error = pyqtSignal(str)
     progress = pyqtSignal(str)
 
@@ -611,7 +571,7 @@ class DiarizationThread(QThread):
                  proxy: str, hf_token: str):
         super().__init__()
         self.audio_path = audio_path
-        self.segments = segments  # list of {start, end, text}
+        self.segments = segments
         self.num_speakers = num_speakers if num_speakers > 0 else None
         self.proxy = proxy
         self.hf_token = hf_token
@@ -627,7 +587,6 @@ class DiarizationThread(QThread):
 
             self.progress.emit("Loading pyannote diarization model...")
 
-            # Set HF token
             if self.hf_token:
                 os.environ["HF_TOKEN"] = self.hf_token
                 os.environ["HUGGINGFACE_HUB_TOKEN"] = self.hf_token
@@ -643,20 +602,17 @@ class DiarizationThread(QThread):
             except Exception:
                 self.progress.emit("Running diarization...")
 
-            # Run diarization
             diarization_kwargs = {}
             if self.num_speakers:
                 diarization_kwargs["num_speakers"] = self.num_speakers
 
             result = pipeline(self.audio_path, **diarization_kwargs)
 
-            # pyannote 4.x returns DiarizeOutput with .speaker_diarization
             if hasattr(result, 'speaker_diarization'):
                 diarization = result.speaker_diarization
             else:
-                diarization = result  # older API
+                diarization = result
 
-            # Map transcription segments to speakers
             self.progress.emit("Mapping speakers to transcription...")
             labeled_segments = []
             for seg in self.segments:
@@ -673,7 +629,6 @@ class DiarizationThread(QThread):
                     "text": seg["text"],
                 })
 
-            # Format output with speaker labels
             lines = []
             current_speaker = None
             for ls in labeled_segments:
@@ -697,7 +652,6 @@ class DiarizationThread(QThread):
 # ---------------------------------------------------------------------------
 
 class CloudTranscribeThread(QThread):
-    """Transcribes audio using OpenRouter STT API."""
     finished = pyqtSignal(str, str, list)
     error = pyqtSignal(str)
     progress = pyqtSignal(str)
@@ -761,16 +715,14 @@ class CloudTranscribeThread(QThread):
 
 
 # ---------------------------------------------------------------------------
-# Per-file transcription worker (used by the parallel batch manager)
+# Per-file transcription worker (parallel batch)
 # ---------------------------------------------------------------------------
 
 class FileTranscribeWorker(QThread):
-    """Transcribes a single file. All signals carry the file path so the
-    manager can route results back to the right list item / output block."""
-    started_job = pyqtSignal(str)                       # path
-    finished_job = pyqtSignal(str, str, str, list)      # path, text, lang, segments
-    error_job = pyqtSignal(str, str)                    # path, message
-    progress_job = pyqtSignal(str, str)                 # path, message
+    started_job = pyqtSignal(str)
+    finished_job = pyqtSignal(str, str, str, list)
+    error_job = pyqtSignal(str, str)
+    progress_job = pyqtSignal(str, str)
 
     def __init__(self, audio_path: str, backend_local: bool,
                  whisper_model: str, translate: bool, language: str,
@@ -859,14 +811,13 @@ class FileTranscribeWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-# Per-file diarization worker (used by the parallel batch manager)
+# Per-file diarization worker (parallel batch)
 # ---------------------------------------------------------------------------
 
 class FileDiarizeWorker(QThread):
-    """Diarizes a single file. Signals carry the path."""
-    finished_job = pyqtSignal(str, str)   # path, formatted_text
-    error_job = pyqtSignal(str, str)      # path, message
-    progress_job = pyqtSignal(str, str)   # path, message
+    finished_job = pyqtSignal(str, str)
+    error_job = pyqtSignal(str, str)
+    progress_job = pyqtSignal(str, str)
 
     def __init__(self, audio_path: str, segments: list, num_speakers: int,
                  proxy: str, hf_token: str):
@@ -928,28 +879,37 @@ class FileDiarizeWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-# MP3 conversion
+# MP3 conversion thread (non-blocking)
 # ---------------------------------------------------------------------------
 
-def wav_to_mp3(wav_path: str, mp3_path: str) -> bool:
-    """Convert WAV to MP3 using ffmpeg. Returns True on success."""
-    try:
-        result = subprocess.run(
-            ["ffmpeg", "-y", "-i", wav_path, "-codec:a", "libmp3lame",
-             "-qscale:a", "2", mp3_path],
-            capture_output=True, timeout=60,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+class Mp3ConvertThread(QThread):
+    finished = pyqtSignal(str, bool)  # (mp3_path, success)
+    error = pyqtSignal(str)
+
+    def __init__(self, wav_path: str, mp3_path: str):
+        super().__init__()
+        self.wav_path = wav_path
+        self.mp3_path = mp3_path
+
+    def run(self):
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-i", self.wav_path, "-codec:a", "libmp3lame",
+                 "-qscale:a", "2", self.mp3_path],
+                capture_output=True, timeout=60,
+            )
+            success = result.returncode == 0
+            self.finished.emit(self.mp3_path, success)
+        except Exception as e:
+            self.error.emit(str(e))
 
 
 # ---------------------------------------------------------------------------
-# Main GUI Window
+# Main GUI Window — minimal, light, multi-threaded
 # ---------------------------------------------------------------------------
 
 class VoiceTranscribeGUI(QMainWindow):
-    # Minimal light palette
+    # Light palette
     _BG = "#ffffff"
     _SURFACE = "#f6f7f9"
     _SURFACE2 = "#eef0f3"
@@ -959,6 +919,8 @@ class VoiceTranscribeGUI(QMainWindow):
     _GREEN_HOVER = "#15803d"
     _RED = "#dc2626"
     _RED_HOVER = "#b91c1c"
+    _ORANGE = "#ea580c"
+    _ORANGE_HOVER = "#c2410c"
     _TEXT = "#111827"
     _TEXT_DIM = "#6b7280"
     _BORDER = "#e5e7eb"
@@ -966,55 +928,74 @@ class VoiceTranscribeGUI(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Voice Transcribe")
-        self.setMinimumSize(640, 600)
-        self.resize(720, 680)
+        self.setMinimumSize(560, 600)
+        self.resize(700, 720)
+
+        # Force the window itself to have a white background (not just the
+        # central widget). This overrides any system dark theme palette.
+        self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(self._BG))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(self._TEXT))
+        pal.setColor(QPalette.ColorRole.Base, QColor(self._BG))
+        pal.setColor(QPalette.ColorRole.Text, QColor(self._TEXT))
+        self.setPalette(pal)
 
         # State
         self.recording_thread = None
         self.transcribe_thread = None
         self.diarize_thread = None
+        self.mp3_thread = None
         self.current_wav = None
         self.current_mp3 = None
         self.recording_start_time = None
         self.realtime_text_parts = []
         self.transcription_segments = []
         self.last_transcribed_text = ""
-        # Recording state machine: "idle" | "recording" | "stopped"
+        # Recording state: "idle" | "recording" | "paused" | "stopped"
         self.recording_state = "idle"
-        # Accumulated recording duration across resume segments (seconds)
         self.recording_elapsed = 0.0
+        self._is_realtime_session = False
 
-        # File upload / drag-and-drop transcription state
-        self.file_queue = []           # list of file paths pending transcription
-        self.current_file_path = None  # file currently being transcribed
-        self.file_mode = False         # True when transcribing uploaded files
-
-        # Parallel batch transcription state
-        self.batch_paths = []          # ordered list of files in the current batch
-        self.batch_results = {}        # path -> (text, lang, segments) or (error_msg,)
-        self.batch_diarize_pending = {}# path -> segments awaiting diarization
-        self.active_workers = []       # currently running FileTranscribeWorker threads
-        self.active_diarize_workers = []  # currently running FileDiarizeWorker threads
+        # File batch state
+        self.file_queue = []
+        self.current_file_path = None
+        self.file_mode = False
+        self.batch_paths = []
+        self.batch_results = {}
+        self.active_workers = []
+        self.active_diarize_workers = []
         self.batch_total = 0
         self.batch_done = 0
         self.batch_cancel = False
 
-        # Ensure dirs exist
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
         self._build_ui()
-        self._load_settings()
+        self._on_backend_change()
         self._apply_theme()
 
-        # Enable drag-and-drop of audio files on the whole window
         self.setAcceptDrops(True)
+
+    # ------------------------------------------------------------------
+    # Theme — force light everywhere
+    # ------------------------------------------------------------------
 
     def _apply_theme(self):
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: {self._BG}; }}
-            QWidget {{ color: {self._TEXT}; font-size: 13px; background: transparent; }}
-            QLabel {{ color: {self._TEXT}; }}
+            QMainWindow, QMainWindow > QWidget {{
+                background-color: {self._BG};
+            }}
+            QWidget {{
+                color: {self._TEXT};
+                font-size: 13px;
+                background-color: {self._BG};
+            }}
+            QLabel {{
+                color: {self._TEXT};
+                background-color: transparent;
+            }}
             QComboBox, QSpinBox, QLineEdit {{
                 background-color: {self._BG};
                 border: 1px solid {self._BORDER};
@@ -1026,225 +1007,275 @@ class VoiceTranscribeGUI(QMainWindow):
             QComboBox:hover, QSpinBox:hover, QLineEdit:hover {{
                 border: 1px solid {self._ACCENT};
             }}
-            QComboBox::drop-down {{ border: none; width: 18px; }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 18px;
+            }}
             QComboBox QAbstractItemView {{
                 background-color: {self._BG};
                 border: 1px solid {self._BORDER};
                 selection-background-color: {self._ACCENT};
                 color: {self._TEXT};
             }}
-            QCheckBox {{ spacing: 8px; }}
+            QCheckBox {{
+                spacing: 8px;
+                background-color: transparent;
+            }}
             QCheckBox::indicator {{
-                width: 16px; height: 16px; border-radius: 4px;
-                border: 1px solid {self._BORDER}; background: {self._BG};
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 2px solid {self._BORDER};
+                background: {self._BG};
+            }}
+            QCheckBox::indicator:hover {{
+                border: 2px solid {self._ACCENT};
             }}
             QCheckBox::indicator:checked {{
-                background: {self._ACCENT}; border: 1px solid {self._ACCENT};
+                background: {self._ACCENT};
+                border: 2px solid {self._ACCENT};
             }}
             QPushButton {{
                 background-color: {self._BG};
                 color: {self._TEXT};
                 border: 1px solid {self._BORDER};
-                border-radius: 6px;
-                padding: 6px 12px;
+                border-radius: 8px;
+                padding: 8px 14px;
             }}
-            QPushButton:hover {{ border: 1px solid {self._ACCENT}; color: {self._ACCENT}; }}
-            QPushButton:disabled {{ color: {self._TEXT_DIM}; }}
+            QPushButton:hover {{
+                border: 1px solid {self._ACCENT};
+                color: {self._ACCENT};
+            }}
+            QPushButton:disabled {{
+                color: {self._TEXT_DIM};
+                background-color: {self._SURFACE2};
+            }}
             QProgressBar {{
                 background-color: {self._SURFACE2};
-                border: none; border-radius: 4px;
-                text-align: center; color: {self._TEXT};
+                border: none;
+                border-radius: 4px;
+                text-align: center;
+                color: {self._TEXT};
             }}
             QProgressBar::chunk {{
-                background-color: {self._ACCENT}; border-radius: 3px;
+                background-color: {self._ACCENT};
+                border-radius: 3px;
             }}
             QTextEdit, QListWidget {{
                 background-color: {self._SURFACE};
                 border: 1px solid {self._BORDER};
-                border-radius: 8px;
-                padding: 8px;
+                border-radius: 10px;
+                padding: 10px;
                 color: {self._TEXT};
                 selection-background-color: {self._ACCENT};
             }}
-            QListWidget::item {{ padding: 6px 4px; border-radius: 4px; }}
-            QListWidget::item:selected {{
-                background-color: {self._ACCENT}; color: white;
+            QListWidget::item {{
+                padding: 6px 4px;
+                border-radius: 4px;
             }}
-            QStatusBar {{ background-color: {self._SURFACE}; color: {self._TEXT_DIM}; }}
+            QListWidget::item:selected {{
+                background-color: {self._ACCENT};
+                color: white;
+            }}
+            QStatusBar {{
+                background-color: {self._SURFACE};
+                color: {self._TEXT_DIM};
+            }}
             QToolTip {{
                 background-color: {self._TEXT};
                 color: white;
-                border: none; padding: 5px 8px;
+                border: none;
+                padding: 5px 8px;
                 border-radius: 4px;
             }}
         """)
 
+    # ------------------------------------------------------------------
+    # UI construction — minimal main + collapsible Advanced
+    # ------------------------------------------------------------------
+
     def _build_ui(self):
         central = QWidget()
+        central.setAutoFillBackground(True)
+        cpal = central.palette()
+        cpal.setColor(QPalette.ColorRole.Window, QColor(self._BG))
+        cpal.setColor(QPalette.ColorRole.Base, QColor(self._BG))
+        cpal.setColor(QPalette.ColorRole.Text, QColor(self._TEXT))
+        central.setPalette(cpal)
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setSpacing(8)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+        root.setContentsMargins(20, 16, 20, 16)
 
-        # --- Top bar: title + settings toggle ---
+        # --- Top bar: title + Advanced toggle ---
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         title = QLabel("Voice Transcribe")
-        title.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {self._TEXT};")
+        title.setStyleSheet(
+            f"font-size: 18px; font-weight: 700; color: {self._TEXT};")
         top.addWidget(title)
         top.addStretch()
-        self.settings_toggle = QPushButton("⚙ Settings")
-        self.settings_toggle.setCheckable(True)
-        self.settings_toggle.setChecked(False)
-        self.settings_toggle.clicked.connect(self._toggle_settings)
-        top.addWidget(self.settings_toggle)
+        self.advanced_toggle = QPushButton("⚙ Advanced")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setChecked(False)
+        self.advanced_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.advanced_toggle.clicked.connect(self._toggle_advanced)
+        top.addWidget(self.advanced_toggle)
         root.addLayout(top)
 
-        # --- Collapsible settings panel ---
-        self.settings_widget = QWidget()
-        sform = QFormLayout(self.settings_widget)
-        sform.setContentsMargins(0, 6, 0, 6)
-        sform.setSpacing(6)
+        # --- Advanced panel (hidden by default) ---
+        self._build_advanced_panel()
+        root.addWidget(self.advanced_widget)
 
-        self.backend_combo = QComboBox()
-        self.backend_combo.addItems(["local (Whisper GPU)", "openrouter (cloud API)"])
-        self.backend_combo.currentIndexChanged.connect(self._on_backend_change)
-        sform.addRow("Backend", self.backend_combo)
+        # --- Recording controls ---
+        rec_box = QVBoxLayout()
+        rec_box.setSpacing(8)
 
-        self.whisper_combo = QComboBox()
-        self.whisper_combo.addItems(WHISPER_MODELS)
-        self.whisper_combo.setCurrentText(DEFAULT_WHISPER_MODEL)
-        sform.addRow("Model", self.whisper_combo)
-
-        self.stt_combo = QComboBox()
-        self.stt_combo.addItems(STT_MODELS)
-        self.stt_combo.setCurrentText(DEFAULT_STT_MODEL)
-        self.stt_combo.setVisible(False)
-        sform.addRow("STT model", self.stt_combo)
-
-        self.lang_combo = QComboBox()
-        self.lang_combo.addItems(["auto", "en", "fa", "ar", "fr", "de", "es", "zh"])
-        sform.addRow("Language", self.lang_combo)
-
-        self.translate_check = QCheckBox("Translate to English")
-        sform.addRow("", self.translate_check)
-
-        mode_row = QHBoxLayout()
-        self.realtime_check = QCheckBox("Real-time")
-        self.realtime_check.setChecked(DEFAULT_REALTIME_STREAMING)
-        self.realtime_check.setToolTip("Show text as you speak (word-by-word)")
-        mode_row.addWidget(self.realtime_check)
-        self.diarize_check = QCheckBox("Diarize")
-        self.diarize_check.setToolTip("Identify multiple speakers")
-        mode_row.addWidget(self.diarize_check)
-        mode_row.addWidget(QLabel("Speakers"))
-        self.num_speakers_spin = QSpinBox()
-        self.num_speakers_spin.setRange(0, 20)
-        self.num_speakers_spin.setValue(0)
-        self.num_speakers_spin.setSpecialValueText("auto")
-        self.num_speakers_spin.setToolTip("Number of speakers (0 = auto-detect)")
-        mode_row.addWidget(self.num_speakers_spin)
-        mode_row.addStretch()
-        sform.addRow("Mode", mode_row)
-
-        par_row = QHBoxLayout()
-        self.parallel_spin = QSpinBox()
-        self.parallel_spin.setRange(1, MAX_PARALLEL)
-        self.parallel_spin.setValue(DEFAULT_PARALLEL_CLOUD)
-        self.parallel_spin.setToolTip("Parallel file jobs (local GPU forces 1)")
-        par_row.addWidget(self.parallel_spin)
-        par_row.addWidget(QLabel("jobs"))
-        par_row.addStretch()
-        sform.addRow("Parallel", par_row)
-
-        self.proxy_edit = QLineEdit(DEFAULT_PROXY)
-        self.proxy_edit.setPlaceholderText("host:port")
-        sform.addRow("Proxy", self.proxy_edit)
-
-        self.settings_widget.setVisible(False)
-        root.addWidget(self.settings_widget)
-
-        # --- Record row ---
-        rec_row = QHBoxLayout()
+        # Record / Pause / Resume button (primary, large)
         self.record_btn = QPushButton("●  Record")
-        self.record_btn.setFixedHeight(44)
+        self.record_btn.setFixedHeight(52)
         self.record_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.record_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self._RED}; color: white;
-                font-size: 14px; font-weight: 600;
-                border-radius: 8px; border: none;
-            }}
-            QPushButton:hover {{ background-color: {self._RED_HOVER}; }}
-        """)
+        self.record_btn.setStyleSheet(self._record_btn_style("idle"))
         self.record_btn.clicked.connect(self._on_record_clicked)
-        rec_row.addWidget(self.record_btn, 1)
+        rec_box.addWidget(self.record_btn)
 
-        # Resume button (only visible after a recording is stopped)
-        self.resume_btn = QPushButton("▶  Resume")
-        self.resume_btn.setFixedHeight(44)
-        self.resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.resume_btn.setStyleSheet(f"""
+        # Stop button (hidden until recording or paused)
+        self.stop_btn = QPushButton("■  Stop")
+        self.stop_btn.setFixedHeight(40)
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.setStyleSheet(f"""
             QPushButton {{
-                background-color: {self._ACCENT}; color: white;
-                font-size: 14px; font-weight: 600;
-                border-radius: 8px; border: none;
+                background-color: {self._ORANGE};
+                color: white;
+                font-size: 14px;
+                font-weight: 600;
+                border-radius: 8px;
+                border: none;
             }}
-            QPushButton:hover {{ background-color: {self._ACCENT_HOVER}; }}
+            QPushButton:hover {{ background-color: {self._ORANGE_HOVER}; }}
         """)
-        self.resume_btn.setVisible(False)
-        self.resume_btn.clicked.connect(self._resume_recording)
-        rec_row.addWidget(self.resume_btn, 1)
+        self.stop_btn.clicked.connect(self._on_stop_clicked)
+        self.stop_btn.setVisible(False)
+        rec_box.addWidget(self.stop_btn)
 
+        # Timer + Live checkbox row
+        timer_row = QHBoxLayout()
+        timer_row.setContentsMargins(0, 0, 0, 0)
         self.timer_label = QLabel("00:00")
-        self.timer_label.setFixedHeight(44)
-        self.timer_label.setStyleSheet(f"font-size: 18px; font-weight: 600; color: {self._TEXT_DIM};")
-        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        rec_row.addWidget(self.timer_label)
-        root.addLayout(rec_row)
+        self.timer_label.setFixedHeight(28)
+        self.timer_label.setStyleSheet(
+            f"font-size: 20px; font-weight: 700; color: {self._TEXT}; "
+            f"background: transparent;")
+        timer_row.addWidget(self.timer_label)
+
+        self.live_check = QCheckBox("Live")
+        self.live_check.setChecked(DEFAULT_REALTIME_STREAMING)
+        self.live_check.setToolTip(
+            "Real-time streaming: show text as you speak (word-by-word)")
+        self.live_check.setStyleSheet(
+            f"font-size: 13px; font-weight: 600; color: {self._TEXT};")
+        timer_row.addWidget(self.live_check)
+
+        timer_row.addStretch()
+
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet(
+            f"color: {self._TEXT_DIM}; font-size: 12px; background: transparent;")
+        timer_row.addWidget(self.status_label)
+        rec_box.addLayout(timer_row)
 
         # Level meter (thin)
         self.level_bar = QProgressBar()
         self.level_bar.setMaximum(100)
         self.level_bar.setTextVisible(False)
         self.level_bar.setFixedHeight(4)
-        root.addWidget(self.level_bar)
+        rec_box.addWidget(self.level_bar)
 
-        # Loading / busy indicator (animated dots). Hidden by default.
+        # Loading indicator (animated)
         self.loading_label = QLabel("")
         self.loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.loading_label.setStyleSheet(
-            f"color: {self._ACCENT}; font-size: 13px; font-weight: 600; background: transparent;")
+            f"color: {self._ACCENT}; font-size: 13px; font-weight: 600; "
+            f"background: transparent;")
         self.loading_label.setVisible(False)
-        root.addWidget(self.loading_label)
+        rec_box.addWidget(self.loading_label)
         self._loading_timer = QTimer(self)
         self._loading_timer.setInterval(400)
         self._loading_dots = 0
         self._loading_timer.timeout.connect(self._tick_loading)
 
-        # --- Drop zone / file list ---
-        self.drop_hint = QLabel("⤓  Drop audio files here  ·  click to browse")
+        root.addLayout(rec_box)
+
+        # --- Action buttons: Transcribe Recorded + Open Files ---
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
+
+        self.transcribe_btn = QPushButton("▶  Transcribe Recorded")
+        self.transcribe_btn.setFixedHeight(42)
+        self.transcribe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.transcribe_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {self._ACCENT};
+                color: white;
+                font-size: 14px;
+                font-weight: 600;
+                border-radius: 8px;
+                border: none;
+            }}
+            QPushButton:hover {{ background-color: {self._ACCENT_HOVER}; }}
+            QPushButton:disabled {{
+                background-color: {self._SURFACE2};
+                color: {self._TEXT_DIM};
+            }}
+        """)
+        self.transcribe_btn.clicked.connect(self._on_transcribe_clicked)
+        self.transcribe_btn.setEnabled(False)
+        action_row.addWidget(self.transcribe_btn, 1)
+
+        self.open_files_btn = QPushButton("📁  Open Files")
+        self.open_files_btn.setFixedHeight(42)
+        self.open_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_files_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {self._BG};
+                color: {self._TEXT};
+                font-size: 14px;
+                font-weight: 600;
+                border: 2px solid {self._BORDER};
+                border-radius: 8px;
+            }}
+            QPushButton:hover {{
+                border: 2px solid {self._ACCENT};
+                color: {self._ACCENT};
+            }}
+        """)
+        self.open_files_btn.clicked.connect(self._upload_files)
+        action_row.addWidget(self.open_files_btn, 1)
+        root.addLayout(action_row)
+
+        # --- File list (hidden when empty) ---
+        self.drop_hint = QLabel("Drop audio files here  ·  or click Open Files")
         self.drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.drop_hint.setStyleSheet(f"""
             QLabel {{
                 border: 2px dashed {self._BORDER};
                 border-radius: 10px;
-                padding: 18px;
+                padding: 14px;
                 color: {self._TEXT_DIM};
                 font-size: 13px;
                 background-color: {self._SURFACE};
             }}
         """)
         self.drop_hint.setCursor(Qt.CursorShape.PointingHandCursor)
-        # Make the hint clickable to open the file dialog
         self.drop_hint.mousePressEvent = lambda e: self._upload_files()
+        self.drop_hint.setVisible(False)
         root.addWidget(self.drop_hint)
 
         self.files_list = QListWidget()
         self.files_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.files_list.setAcceptDrops(True)
         self.files_list.setDragDropMode(QListWidget.DragDropMode.NoDragDrop)
-        self.files_list.setMaximumHeight(120)
+        self.files_list.setMaximumHeight(110)
         self.files_list.setVisible(False)
         root.addWidget(self.files_list)
 
@@ -1256,34 +1287,23 @@ class VoiceTranscribeGUI(QMainWindow):
         self.batch_progress.setVisible(False)
         root.addWidget(self.batch_progress)
 
-        # --- File action row (compact) ---
+        # File list action row (compact, only visible when files exist)
         file_row = QHBoxLayout()
-        self.upload_btn = QPushButton("+ Add")
-        self.upload_btn.setToolTip("Add audio files")
-        self.upload_btn.clicked.connect(self._upload_files)
-        file_row.addWidget(self.upload_btn)
-
-        self.transcribe_files_btn = QPushButton("▶ Transcribe")
-        self.transcribe_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.transcribe_files_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self._ACCENT}; color: white;
-                font-weight: 600; border-radius: 6px; border: none;
-            }}
-            QPushButton:hover {{ background-color: {self._ACCENT_HOVER}; }}
-            QPushButton:disabled {{ background-color: {self._SURFACE2}; color: {self._TEXT_DIM}; }}
-        """)
-        self.transcribe_files_btn.clicked.connect(self._transcribe_files)
-        file_row.addWidget(self.transcribe_files_btn)
-
+        file_row.setSpacing(6)
         self.cancel_batch_btn = QPushButton("Cancel")
         self.cancel_batch_btn.setStyleSheet(f"""
             QPushButton {{
-                background-color: {self._RED}; color: white;
-                border-radius: 6px; border: none;
+                background-color: {self._RED};
+                color: white;
+                border-radius: 6px;
+                border: none;
+                padding: 5px 10px;
             }}
             QPushButton:hover {{ background-color: {self._RED_HOVER}; }}
-            QPushButton:disabled {{ background-color: {self._SURFACE2}; color: {self._TEXT_DIM}; }}
+            QPushButton:disabled {{
+                background-color: {self._SURFACE2};
+                color: {self._TEXT_DIM};
+            }}
         """)
         self.cancel_batch_btn.setEnabled(False)
         self.cancel_batch_btn.clicked.connect(self._cancel_batch)
@@ -1298,21 +1318,27 @@ class VoiceTranscribeGUI(QMainWindow):
         self.clear_files_btn = QPushButton("Clear")
         self.clear_files_btn.clicked.connect(self._clear_files)
         file_row.addWidget(self.clear_files_btn)
-        root.addLayout(file_row)
 
-        self.status_label = QLabel("Ready")
-        self.status_label.setStyleSheet(f"color: {self._TEXT_DIM}; font-size: 12px;")
-        root.addWidget(self.status_label)
+        self.file_actions_widget = QWidget()
+        self.file_actions_widget.setLayout(file_row)
+        self.file_actions_widget.setVisible(False)
+        root.addWidget(self.file_actions_widget)
 
-        # --- Output ---
+        # --- Output text area (dominant) ---
         self.text_output = QTextEdit()
         self.text_output.setReadOnly(True)
         self.text_output.setFont(QFont("Monospace", 11))
-        self.text_output.setPlaceholderText("Transcription will appear here…")
+        self.text_output.setPlaceholderText(
+            "Transcription will appear here…\n\n"
+            "1. Click Record to start recording\n"
+            "2. Click Stop when done\n"
+            "3. Click Transcribe Recorded to convert to text\n\n"
+            "Or click Open Files to import audio files.")
         root.addWidget(self.text_output, 1)
 
-        # --- Bottom action row (minimal) ---
+        # --- Bottom action row ---
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
         self.copy_btn = QPushButton("Copy")
         self.copy_btn.clicked.connect(self._copy_text)
         bottom.addWidget(self.copy_btn)
@@ -1335,13 +1361,140 @@ class VoiceTranscribeGUI(QMainWindow):
         bottom.addStretch()
         root.addLayout(bottom)
 
-        self.statusBar().showMessage("Drop files or click Record.")
+        self.statusBar().showMessage("Ready. Click Record or Open Files.")
 
-    def _toggle_settings(self):
-        self.settings_widget.setVisible(self.settings_toggle.isChecked())
+    def _build_advanced_panel(self):
+        self.advanced_widget = QWidget()
+        form = QFormLayout(self.advanced_widget)
+        form.setContentsMargins(12, 8, 12, 8)
+        form.setSpacing(8)
+        self.advanced_widget.setStyleSheet(f"""
+            QWidget {{
+                background-color: {self._SURFACE};
+                border: 1px solid {self._BORDER};
+                border-radius: 10px;
+            }}
+        """)
+
+        self.backend_combo = QComboBox()
+        self.backend_combo.addItems(["local (Whisper GPU)", "openrouter (cloud API)"])
+        self.backend_combo.currentIndexChanged.connect(self._on_backend_change)
+        form.addRow("Backend", self.backend_combo)
+
+        self.whisper_combo = QComboBox()
+        self.whisper_combo.addItems(WHISPER_MODELS)
+        self.whisper_combo.setCurrentText(DEFAULT_WHISPER_MODEL)
+        form.addRow("Model", self.whisper_combo)
+
+        self.stt_combo = QComboBox()
+        self.stt_combo.addItems(STT_MODELS)
+        self.stt_combo.setCurrentText(DEFAULT_STT_MODEL)
+        self.stt_combo.setVisible(False)
+        form.addRow("STT model", self.stt_combo)
+
+        self.lang_combo = QComboBox()
+        self.lang_combo.addItems(["auto", "en", "fa", "ar", "fr", "de", "es", "zh"])
+        form.addRow("Language", self.lang_combo)
+
+        self.translate_check = QCheckBox("Translate to English")
+        form.addRow("", self.translate_check)
+
+        mode_row = QHBoxLayout()
+        self.diarize_check = QCheckBox("Speaker diarization")
+        self.diarize_check.setToolTip("Identify multiple speakers")
+        mode_row.addWidget(self.diarize_check)
+        mode_row.addWidget(QLabel("Speakers"))
+        self.num_speakers_spin = QSpinBox()
+        self.num_speakers_spin.setRange(0, 20)
+        self.num_speakers_spin.setValue(0)
+        self.num_speakers_spin.setSpecialValueText("auto")
+        self.num_speakers_spin.setToolTip("Number of speakers (0 = auto-detect)")
+        mode_row.addWidget(self.num_speakers_spin)
+        mode_row.addStretch()
+        form.addRow("Diarize", mode_row)
+
+        par_row = QHBoxLayout()
+        self.parallel_spin = QSpinBox()
+        self.parallel_spin.setRange(1, MAX_PARALLEL)
+        self.parallel_spin.setValue(DEFAULT_PARALLEL_CLOUD)
+        self.parallel_spin.setToolTip("Parallel file jobs (local GPU forces 1)")
+        par_row.addWidget(self.parallel_spin)
+        par_row.addWidget(QLabel("jobs"))
+        par_row.addStretch()
+        form.addRow("Parallel", par_row)
+
+        self.proxy_edit = QLineEdit(DEFAULT_PROXY)
+        self.proxy_edit.setPlaceholderText("host:port")
+        form.addRow("Proxy", self.proxy_edit)
+
+        self.advanced_widget.setVisible(False)
+
+    def _toggle_advanced(self):
+        self.advanced_widget.setVisible(self.advanced_toggle.isChecked())
 
     # ------------------------------------------------------------------
-    # Loading indicator (animated dots)
+    # Button styles
+    # ------------------------------------------------------------------
+
+    def _record_btn_style(self, state):
+        if state == "recording":
+            return f"""
+                QPushButton {{
+                    background-color: {self._GREEN};
+                    color: white;
+                    font-size: 16px;
+                    font-weight: 700;
+                    border-radius: 10px;
+                    border: none;
+                }}
+                QPushButton:hover {{ background-color: {self._GREEN_HOVER}; }}
+            """
+        elif state == "paused":
+            return f"""
+                QPushButton {{
+                    background-color: {self._ACCENT};
+                    color: white;
+                    font-size: 16px;
+                    font-weight: 700;
+                    border-radius: 10px;
+                    border: none;
+                }}
+                QPushButton:hover {{ background-color: {self._ACCENT_HOVER}; }}
+            """
+        else:  # idle or stopped
+            return f"""
+                QPushButton {{
+                    background-color: {self._RED};
+                    color: white;
+                    font-size: 16px;
+                    font-weight: 700;
+                    border-radius: 10px;
+                    border: none;
+                }}
+                QPushButton:hover {{ background-color: {self._RED_HOVER}; }}
+            """
+
+    def _update_record_button(self):
+        s = self.recording_state
+        if s == "recording":
+            self.record_btn.setText("⏸  Pause")
+            self.record_btn.setStyleSheet(self._record_btn_style("recording"))
+            self.stop_btn.setVisible(True)
+        elif s == "paused":
+            self.record_btn.setText("▶  Resume")
+            self.record_btn.setStyleSheet(self._record_btn_style("paused"))
+            self.stop_btn.setVisible(True)
+        elif s == "stopped":
+            self.record_btn.setText("●  New Recording")
+            self.record_btn.setStyleSheet(self._record_btn_style("idle"))
+            self.stop_btn.setVisible(False)
+        else:  # idle
+            self.record_btn.setText("●  Record")
+            self.record_btn.setStyleSheet(self._record_btn_style("idle"))
+            self.stop_btn.setVisible(False)
+
+    # ------------------------------------------------------------------
+    # Loading indicator
     # ------------------------------------------------------------------
 
     def _start_loading(self, text="Working"):
@@ -1358,14 +1511,19 @@ class VoiceTranscribeGUI(QMainWindow):
 
     def _tick_loading(self):
         self._loading_dots = (self._loading_dots + 1) % 4
-        spinner = ["◌", "◐", "◓", "◑", "●"][self._loading_dots]
+        spinner = ["◌", "◐", "◓", "◑"][self._loading_dots]
         self.loading_label.setText(f"{self._loading_text}  {spinner}")
+
+    # ------------------------------------------------------------------
+    # Backend change
+    # ------------------------------------------------------------------
 
     def _on_backend_change(self):
         is_local = self.backend_combo.currentIndex() == 0
         self.whisper_combo.setVisible(is_local)
         self.stt_combo.setVisible(not is_local)
-        form = self.whisper_combo.parent().layout()
+        # Show/hide labels in the form
+        form = self.advanced_widget.layout()
         for i in range(form.rowCount()):
             item = form.itemAt(i, QFormLayout.ItemRole.LabelRole)
             field = form.itemAt(i, QFormLayout.ItemRole.FieldRole)
@@ -1375,21 +1533,401 @@ class VoiceTranscribeGUI(QMainWindow):
             if field and field.widget() == self.stt_combo:
                 if item and item.widget():
                     item.widget().setVisible(not is_local)
-        self.translate_check.setVisible(is_local)
-        for i in range(form.rowCount()):
-            field = form.itemAt(i, QFormLayout.ItemRole.FieldRole)
-            item = form.itemAt(i, QFormLayout.ItemRole.LabelRole)
             if field and field.widget() == self.translate_check:
                 if item and item.widget():
                     item.widget().setVisible(is_local)
-        # Adjust parallel-jobs default to match the backend (only if user
-        # hasn't started a batch yet)
         if not self.active_workers:
-            self.parallel_spin.setValue(DEFAULT_PARALLEL_LOCAL if is_local
-                                        else DEFAULT_PARALLEL_CLOUD)
+            self.parallel_spin.setValue(
+                DEFAULT_PARALLEL_LOCAL if is_local else DEFAULT_PARALLEL_CLOUD)
 
     # ------------------------------------------------------------------
-    # Drag & drop + file upload handling
+    # Recording state machine
+    #   idle      -> [Record]  -> recording
+    #   recording -> [Pause]   -> paused
+    #   paused    -> [Resume]  -> recording
+    #   recording/paused -> [Stop] -> stopped
+    #   stopped   -> [New]     -> idle (then starts fresh recording)
+    # ------------------------------------------------------------------
+
+    def _on_record_clicked(self):
+        """Primary button: cycles Record / Pause / Resume / New."""
+        if self.recording_state == "idle":
+            self._start_recording()
+        elif self.recording_state == "recording":
+            self._pause_recording()
+        elif self.recording_state == "paused":
+            self._resume_recording()
+        elif self.recording_state == "stopped":
+            # "New Recording" — discard current, start fresh
+            self._reset_recording_state()
+            self._start_recording()
+
+    def _on_stop_clicked(self):
+        """Stop button: finalize the recording."""
+        if self.recording_state in ("recording", "paused"):
+            self._stop_recording()
+
+    def _start_recording(self):
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        self.current_wav = str(RECORDINGS_DIR / f"rec_{ts}.wav")
+        self.current_mp3 = str(RECORDINGS_DIR / f"rec_{ts}.mp3")
+        self.realtime_text_parts = []
+        self.transcription_segments = []
+        self.last_transcribed_text = ""
+        self.recording_elapsed = 0.0
+        self.text_output.clear()
+
+        is_realtime = self.live_check.isChecked()
+        is_local = self.backend_combo.currentIndex() == 0
+        self._is_realtime_session = is_realtime and is_local
+
+        if self._is_realtime_session:
+            self.recording_thread = RealtimeStreamThread(
+                output_wav=self.current_wav,
+                whisper_model=self.whisper_combo.currentText(),
+                translate=self.translate_check.isChecked(),
+                language=self.lang_combo.currentText(),
+                proxy=self.proxy_edit.text().strip(),
+            )
+            self.recording_thread.level_update.connect(self._on_level)
+            self.recording_thread.partial_text.connect(self._on_partial_text)
+            self.recording_thread.error.connect(self._on_recording_error)
+            self.recording_thread.finished_recording.connect(self._on_realtime_done)
+        else:
+            self.recording_thread = RecordingThread(self.current_wav)
+            self.recording_thread.level_update.connect(self._on_level)
+            self.recording_thread.error.connect(self._on_recording_error)
+
+        self.recording_thread.start()
+        self.recording_start_time = time.time()
+        self.recording_state = "recording"
+        self._update_record_button()
+        mode = "live streaming" if self._is_realtime_session else "standard"
+        self.statusBar().showMessage(f"Recording ({mode})… Click Pause or Stop.")
+        self._update_timer()
+
+    def _pause_recording(self):
+        if self.recording_thread and self.recording_thread.isRunning():
+            self.recording_thread.pause()
+            # Accumulate elapsed time up to the pause point
+            if self.recording_start_time:
+                self.recording_elapsed += time.time() - self.recording_start_time
+                self.recording_start_time = None
+        self.recording_state = "paused"
+        self._update_record_button()
+        self.level_bar.setValue(0)
+        self.statusBar().showMessage("Paused. Click Resume to continue, Stop to finish.")
+        # In live mode, the text so far is already visible in the output area
+        if self._is_realtime_session and self.realtime_text_parts:
+            self.status_label.setText(
+                f"Paused — {len(self.realtime_text_parts)} utterance(s) transcribed")
+
+    def _resume_recording(self):
+        if self.recording_thread and self.recording_thread.isRunning():
+            self.recording_thread.resume()
+            self.recording_start_time = time.time()
+        self.recording_state = "recording"
+        self._update_record_button()
+        self.statusBar().showMessage("Recording… Click Pause or Stop.")
+        self._update_timer()
+
+    def _stop_recording(self):
+        if self.recording_thread and self.recording_thread.isRunning():
+            self.recording_thread.stop()
+            # Don't wait here — the thread's finished signal will trigger
+            # _on_recording_stopped or _on_realtime_done
+        # Accumulate elapsed time
+        if self.recording_start_time:
+            self.recording_elapsed += time.time() - self.recording_start_time
+            self.recording_start_time = None
+        self.recording_state = "stopped"
+        self._update_record_button()
+        self.level_bar.setValue(0)
+        self.statusBar().showMessage("Stopping…")
+        # The thread will finish and emit its signal; for standard recording,
+        # we need to wait for it to complete and then process
+        if self.recording_thread:
+            # Use a timer to check if the thread has finished, then process
+            QTimer.singleShot(100, self._check_recording_finished)
+
+    def _check_recording_finished(self):
+        """Poll until the recording thread finishes, then process the result."""
+        if self.recording_thread and self.recording_thread.isRunning():
+            QTimer.singleShot(100, self._check_recording_finished)
+            return
+        # Thread has finished
+        if self._is_realtime_session:
+            # RealtimeStreamThread emits finished_recording -> _on_realtime_done
+            # which handles everything
+            pass
+        else:
+            # Standard recording: the RecordingThread doesn't emit a "finished"
+            # signal with data, so we handle it here
+            self._on_recording_stopped()
+
+    def _reset_recording_state(self):
+        self.current_wav = None
+        self.current_mp3 = None
+        self.recording_elapsed = 0.0
+        self.recording_start_time = None
+        self.realtime_text_parts = []
+        self.transcription_segments = []
+        self.last_transcribed_text = ""
+        self.timer_label.setText("00:00")
+        self.level_bar.setValue(0)
+        self.recording_state = "idle"
+        self._update_record_button()
+        self.transcribe_btn.setEnabled(self._can_transcribe())
+
+    def _update_timer(self):
+        if self.recording_state == "recording" and self.recording_start_time:
+            elapsed = self.recording_elapsed + (time.time() - self.recording_start_time)
+            mins = int(elapsed // 60)
+            secs = int(elapsed % 60)
+            self.timer_label.setText(f"{mins:02d}:{secs:02d}")
+            QTimer.singleShot(200, self._update_timer)
+        elif self.recording_state == "paused":
+            # Show accumulated time while paused
+            elapsed = self.recording_elapsed
+            mins = int(elapsed // 60)
+            secs = int(elapsed % 60)
+            self.timer_label.setText(f"{mins:02d}:{secs:02d}")
+
+    def _on_level(self, level):
+        self.level_bar.setValue(int(min(level * 100 * 3, 100)))
+
+    def _on_partial_text(self, text):
+        """Real-time streaming: new text arrived."""
+        self.realtime_text_parts.append(text)
+        full_text = " ".join(self.realtime_text_parts)
+        self.text_output.setPlainText(full_text)
+        cursor = self.text_output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.text_output.setTextCursor(cursor)
+        self.status_label.setText(
+            f"Live: {len(self.realtime_text_parts)} utterance(s)")
+
+    def _on_realtime_done(self, wav_path):
+        """Real-time recording finished."""
+        self._on_recording_stopped()
+        if self.diarize_check.isChecked():
+            self._run_diarization_on_realtime()
+
+    def _on_recording_error(self, msg):
+        self.recording_state = "idle"
+        self._update_record_button()
+        self.level_bar.setValue(0)
+        self.timer_label.setText("00:00")
+        self.recording_start_time = None
+        self._stop_loading()
+        QMessageBox.critical(self, "Recording Error", msg)
+
+    def _on_recording_stopped(self):
+        """Standard recording finished — convert to MP3 in a background thread."""
+        self.level_bar.setValue(0)
+
+        if self.current_wav and os.path.exists(self.current_wav):
+            # Convert to MP3 in a background thread (non-blocking)
+            self._start_loading("Converting to MP3")
+            self.status_label.setText("Converting to MP3…")
+            self.mp3_thread = Mp3ConvertThread(self.current_wav, self.current_mp3)
+            self.mp3_thread.finished.connect(self._on_mp3_done)
+            self.mp3_thread.error.connect(self._on_mp3_error)
+            self.mp3_thread.start()
+        else:
+            self.recording_state = "idle"
+            self._update_record_button()
+
+    def _on_mp3_done(self, mp3_path, success):
+        self._stop_loading()
+        if success:
+            self.status_label.setText(
+                f"Saved: {os.path.basename(mp3_path)}")
+            self.statusBar().showMessage(
+                "Recording saved. Click Transcribe Recorded, or New to discard.")
+        else:
+            self.status_label.setText("MP3 conversion failed. WAV saved.")
+            self.current_mp3 = None
+            self.statusBar().showMessage(
+                "MP3 conversion failed (WAV saved). Click Transcribe Recorded.")
+
+        # Add the recording to the file list
+        self._add_recording_to_file_list()
+        # Enable the Transcribe button
+        self.transcribe_btn.setEnabled(True)
+
+    def _on_mp3_error(self, msg):
+        self._stop_loading()
+        self.status_label.setText("MP3 conversion error.")
+        self.current_mp3 = None
+        self._add_recording_to_file_list()
+        self.transcribe_btn.setEnabled(True)
+
+    def _add_recording_to_file_list(self):
+        audio = (self.current_mp3 if self.current_mp3
+                 and os.path.exists(self.current_mp3) else self.current_wav)
+        if not audio or not os.path.exists(audio):
+            return
+        for i in range(self.files_list.count()):
+            if self.files_list.item(i).data(Qt.ItemDataRole.UserRole) == audio:
+                return
+        item = QListWidgetItem(f"🎙  {os.path.basename(audio)}")
+        item.setData(Qt.ItemDataRole.UserRole, audio)
+        item.setToolTip(audio)
+        self.files_list.addItem(item)
+        self.drop_hint.setVisible(False)
+        self.files_list.setVisible(True)
+        self.file_actions_widget.setVisible(True)
+
+    # ------------------------------------------------------------------
+    # Transcribe button — handles both recorded audio and uploaded files
+    # ------------------------------------------------------------------
+
+    def _can_transcribe(self) -> bool:
+        """True if there's something to transcribe."""
+        if self.files_list.count() > 0:
+            return True
+        if self.current_wav and os.path.exists(self.current_wav):
+            return True
+        return False
+
+    def _on_transcribe_clicked(self):
+        """Transcribe all files in the list (including the recording)."""
+        if self.files_list.count() > 0:
+            self._transcribe_files()
+        elif self.current_wav and os.path.exists(self.current_wav):
+            self._transcribe_single_recording()
+
+    def _transcribe_single_recording(self):
+        audio = (self.current_mp3 if self.current_mp3
+                 and os.path.exists(self.current_mp3) else self.current_wav)
+        if not audio or not os.path.exists(audio):
+            QMessageBox.warning(self, "No Recording", "Please record something first.")
+            return
+
+        proxy = self.proxy_edit.text().strip()
+        is_local = self.backend_combo.currentIndex() == 0
+
+        if is_local:
+            self.transcribe_thread = LocalTranscribeThread(
+                audio_path=audio,
+                model_name=self.whisper_combo.currentText(),
+                translate=self.translate_check.isChecked(),
+                language=self.lang_combo.currentText(),
+                proxy=proxy,
+            )
+        else:
+            self.transcribe_thread = CloudTranscribeThread(
+                audio_path=audio,
+                model=self.stt_combo.currentText(),
+                language=self.lang_combo.currentText(),
+                proxy=proxy,
+            )
+
+        self.transcribe_thread.finished.connect(self._on_transcribe_done)
+        self.transcribe_thread.error.connect(self._on_transcribe_error)
+        self.transcribe_thread.progress.connect(self._on_transcribe_progress)
+        self._start_loading("Transcribing recording")
+        self.text_output.clear()
+        self.transcribe_btn.setEnabled(False)
+        self.transcribe_thread.start()
+
+    def _on_transcribe_progress(self, msg):
+        self.status_label.setText(msg)
+        self.statusBar().showMessage(msg)
+
+    def _on_transcribe_done(self, text, lang, segments):
+        self._stop_loading()
+        self.transcription_segments = segments
+        self.last_transcribed_text = text
+        self.text_output.setPlainText(text)
+        self.status_label.setText(f"Done (language: {lang})")
+        self.statusBar().showMessage("Transcription complete.")
+        self.transcribe_btn.setEnabled(self._can_transcribe())
+
+        audio = self.current_mp3 or self.current_wav
+        model = (f"local:{self.whisper_combo.currentText()}"
+                 if self.backend_combo.currentIndex() == 0
+                 else f"openrouter:{self.stt_combo.currentText()}")
+        self._log_history(audio, model, text)
+
+        if self.diarize_check.isChecked() and segments:
+            self._run_diarization(segments)
+
+    def _on_transcribe_error(self, msg):
+        self._stop_loading()
+        self.status_label.setText("Error")
+        self.transcribe_btn.setEnabled(self._can_transcribe())
+        QMessageBox.critical(self, "Transcription Error", msg)
+
+    # ------------------------------------------------------------------
+    # Diarization
+    # ------------------------------------------------------------------
+
+    def _run_diarization(self, segments):
+        audio = (self.current_mp3 if self.current_mp3
+                 and os.path.exists(self.current_mp3) else self.current_wav)
+        if not audio:
+            QMessageBox.warning(self, "No Audio", "No audio file to diarize.")
+            return
+
+        hf_token = get_hf_token()
+        if not hf_token:
+            QMessageBox.warning(self, "No HuggingFace Token",
+                "Speaker diarization needs a HuggingFace token.\n"
+                "Get one at https://huggingface.co/settings/tokens\n"
+                "Then save it with: echo 'hf_xxx' > ~/.config/voice_transcribe/hf_token.txt")
+            return
+
+        self.diarize_thread = DiarizationThread(
+            audio_path=audio,
+            segments=segments,
+            num_speakers=self.num_speakers_spin.value(),
+            proxy=self.proxy_edit.text().strip(),
+            hf_token=hf_token,
+        )
+        self.diarize_thread.finished.connect(self._on_diarize_done)
+        self.diarize_thread.error.connect(self._on_diarize_error)
+        self.diarize_thread.progress.connect(self._on_transcribe_progress)
+        self.status_label.setText("Running speaker diarization…")
+        self._start_loading("Diarizing")
+        self.diarize_thread.start()
+
+    def _run_diarization_on_realtime(self):
+        audio = (self.current_mp3 if self.current_mp3
+                 and os.path.exists(self.current_mp3) else self.current_wav)
+        if not audio:
+            return
+        self.status_label.setText("Transcribing full audio for diarization...")
+        self.transcribe_thread = LocalTranscribeThread(
+            audio_path=audio,
+            model_name=self.whisper_combo.currentText(),
+            translate=self.translate_check.isChecked(),
+            language=self.lang_combo.currentText(),
+            proxy=self.proxy_edit.text().strip(),
+        )
+        self.transcribe_thread.finished.connect(
+            lambda text, lang, segs: self._run_diarization(segs))
+        self.transcribe_thread.error.connect(self._on_transcribe_error)
+        self.transcribe_thread.progress.connect(self._on_transcribe_progress)
+        self._start_loading("Transcribing for diarization")
+        self.transcribe_thread.start()
+
+    def _on_diarize_done(self, formatted_text):
+        self._stop_loading()
+        self.text_output.setPlainText(formatted_text)
+        self.status_label.setText("Diarization complete.")
+        self.statusBar().showMessage("Speaker diarization complete.")
+        audio = self.current_mp3 or self.current_wav
+        self._log_history(audio, "diarization", formatted_text)
+
+    def _on_diarize_error(self, msg):
+        self._stop_loading()
+        self.status_label.setText("Diarization error")
+        QMessageBox.critical(self, "Diarization Error", msg)
+
+    # ------------------------------------------------------------------
+    # Drag & drop + file upload
     # ------------------------------------------------------------------
 
     def _is_audio_file(self, path: str) -> bool:
@@ -1424,7 +1962,6 @@ class VoiceTranscribeGUI(QMainWindow):
             event.ignore()
 
     def _add_files(self, files):
-        """Add files to the list widget (skipping duplicates)."""
         existing = set()
         for i in range(self.files_list.count()):
             it = self.files_list.item(i)
@@ -1440,14 +1977,15 @@ class VoiceTranscribeGUI(QMainWindow):
             existing.add(f)
             added += 1
         if added:
-            # Show the list, hide the empty-state hint
             self.drop_hint.setVisible(False)
             self.files_list.setVisible(True)
-            self.statusBar().showMessage(f"Added {added} file(s). "
-                                         f"{self.files_list.count()} in list.")
+            self.file_actions_widget.setVisible(True)
+            self.transcribe_btn.setEnabled(True)
+            self.statusBar().showMessage(
+                f"Added {added} file(s). {self.files_list.count()} in list. "
+                f"Click Transcribe Recorded to process.")
 
     def _upload_files(self):
-        """Open a file dialog to select one or more audio files."""
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Select Audio Files to Transcribe",
             os.path.expanduser("~"),
@@ -1459,6 +1997,8 @@ class VoiceTranscribeGUI(QMainWindow):
     def _remove_selected_file(self):
         for item in self.files_list.selectedItems():
             self.files_list.takeItem(self.files_list.row(item))
+        if self.files_list.count() == 0:
+            self.transcribe_btn.setEnabled(self._can_transcribe())
 
     def _clear_files(self):
         if self.active_workers or self.active_diarize_workers:
@@ -1468,8 +2008,9 @@ class VoiceTranscribeGUI(QMainWindow):
         self.file_queue = []
         self.batch_progress.setValue(0)
         self.batch_progress.setVisible(False)
-        self.drop_hint.setVisible(True)
         self.files_list.setVisible(False)
+        self.file_actions_widget.setVisible(False)
+        self.transcribe_btn.setEnabled(self._can_transcribe())
         self.statusBar().showMessage("File list cleared.")
 
     # ------------------------------------------------------------------
@@ -1477,16 +2018,15 @@ class VoiceTranscribeGUI(QMainWindow):
     # ------------------------------------------------------------------
 
     def _set_file_item_status(self, path, icon, status_text=None):
-        """Update the icon/prefix of the list item for the given path."""
         for i in range(self.files_list.count()):
             it = self.files_list.item(i)
             if it.data(Qt.ItemDataRole.UserRole) == path:
                 name = os.path.basename(path)
-                it.setText(f"{icon}  {name}" + (f"  — {status_text}" if status_text else ""))
+                it.setText(f"{icon}  {name}"
+                           + (f"  — {status_text}" if status_text else ""))
                 return
 
     def _transcribe_files(self):
-        """Start a parallel batch transcription of all files in the list."""
         if self.active_workers or self.active_diarize_workers:
             QMessageBox.warning(self, "Busy", "A batch is already running.")
             return
@@ -1495,10 +2035,9 @@ class VoiceTranscribeGUI(QMainWindow):
             return
         if not self.files_list.count():
             QMessageBox.warning(self, "No Files",
-                                "Add audio files first (drag & drop or click Upload).")
+                                "Add audio files first (Open Files or drag & drop).")
             return
 
-        # Build the ordered batch from the list widget
         self.batch_paths = []
         for i in range(self.files_list.count()):
             path = self.files_list.item(i).data(Qt.ItemDataRole.UserRole)
@@ -1514,53 +2053,49 @@ class VoiceTranscribeGUI(QMainWindow):
         self.batch_total = len(self.batch_paths)
         self.batch_done = 0
         self.batch_results = {}
-        self.batch_diarize_pending = {}
         self.active_workers = []
         self.active_diarize_workers = []
         self.batch_progress.setValue(0)
         self.batch_progress.setMaximum(self.batch_total)
         self.batch_progress.setVisible(True)
         self.text_output.clear()
-        self.transcribe_files_btn.setEnabled(False)
-        self.upload_btn.setEnabled(False)
+        self.transcribe_btn.setEnabled(False)
+        self.open_files_btn.setEnabled(False)
         self.cancel_batch_btn.setEnabled(True)
         self._start_loading(f"Transcribing {self.batch_total} file(s)")
 
-        # Reset all list items to "queued"
         for p in self.batch_paths:
             self._set_file_item_status(p, "⏳", "queued")
 
-        # Determine concurrency
         is_local = self.backend_combo.currentIndex() == 0
         max_jobs = self.parallel_spin.value()
         if is_local:
-            max_jobs = 1  # GPU is single-stream; ignore higher values for local
+            max_jobs = 1
         self._batch_max_jobs = max_jobs
 
         proxy = self.proxy_edit.text().strip()
-        whisper_model = self.whisper_combo.currentText()
-        translate = self.translate_check.isChecked()
-        language = self.lang_combo.currentText()
-        stt_model = self.stt_combo.currentText()
-        self._batch_cfg = dict(proxy=proxy, backend_local=is_local,
-                               whisper_model=whisper_model, translate=translate,
-                               language=language, stt_model=stt_model)
+        self._batch_cfg = dict(
+            proxy=proxy,
+            backend_local=is_local,
+            whisper_model=self.whisper_combo.currentText(),
+            translate=self.translate_check.isChecked(),
+            language=self.lang_combo.currentText(),
+            stt_model=self.stt_combo.currentText(),
+        )
 
-        self.status_label.setText(f"Batch: 0/{self.batch_total} done "
-                                  f"({len(self.active_workers)} active)")
-        self.statusBar().showMessage(f"Transcribing {self.batch_total} file(s) "
-                                     f"with up to {max_jobs} parallel job(s)...")
-        # Launch the first wave of workers
+        self.status_label.setText(
+            f"Batch: 0/{self.batch_total} done ({len(self.active_workers)} active)")
+        self.statusBar().showMessage(
+            f"Transcribing {self.batch_total} file(s) "
+            f"with up to {max_jobs} parallel job(s)…")
         self._launch_batch_workers()
 
     def _launch_batch_workers(self):
-        """Spawn workers up to the concurrency limit, pulling from batch_paths."""
         if self.batch_cancel:
             return
         is_local = self._batch_cfg["backend_local"]
         while (len(self.active_workers) < self._batch_max_jobs
                and self.batch_paths):
-
             path = self.batch_paths.pop(0)
             self._set_file_item_status(path, "▶", "transcribing")
             worker = FileTranscribeWorker(
@@ -1584,7 +2119,6 @@ class VoiceTranscribeGUI(QMainWindow):
 
     def _on_worker_progress(self, path, msg):
         self._set_file_item_status(path, "▶", msg)
-        # Update the loading indicator with live counts
         if hasattr(self, "_loading_text"):
             self.loading_label.setText(
                 f"Transcribing {self.batch_done}/{self.batch_total}  "
@@ -1595,13 +2129,11 @@ class VoiceTranscribeGUI(QMainWindow):
         self.batch_results[path] = ("ok", text, lang, segments)
         self._set_file_item_status(path, "✓", "done")
         self._append_file_output(path, text, lang)
-        # Log to history
         model = (f"local:{self._batch_cfg['whisper_model']}"
                  if self._batch_cfg["backend_local"]
                  else f"openrouter:{self._batch_cfg['stt_model']}")
         self._log_history(path, model, text)
         self._retire_worker(path)
-        # Diarization if enabled (local backend only, needs segments)
         if (self.diarize_check.isChecked() and segments
                 and self._batch_cfg["backend_local"]):
             self._start_file_diarize(path, segments)
@@ -1616,7 +2148,6 @@ class VoiceTranscribeGUI(QMainWindow):
         self._batch_advance()
 
     def _retire_worker(self, path):
-        """Remove the finished worker from active_workers and update counters."""
         for w in list(self.active_workers):
             if w.audio_path == path:
                 w.wait(2000)
@@ -1629,9 +2160,7 @@ class VoiceTranscribeGUI(QMainWindow):
             f"({len(self.active_workers)} active)")
 
     def _batch_advance(self):
-        """After a job finishes, launch more workers or finish the batch."""
         if self.batch_cancel:
-            # Wait for in-flight workers, then finalize
             if not self.active_workers and not self.active_diarize_workers:
                 self._finish_batch()
             return
@@ -1642,8 +2171,8 @@ class VoiceTranscribeGUI(QMainWindow):
 
     def _finish_batch(self):
         self.file_mode = False
-        self.transcribe_files_btn.setEnabled(True)
-        self.upload_btn.setEnabled(True)
+        self.transcribe_btn.setEnabled(self._can_transcribe())
+        self.open_files_btn.setEnabled(True)
         self.cancel_batch_btn.setEnabled(False)
         self._stop_loading()
         errs = sum(1 for v in self.batch_results.values() if v[0] == "err")
@@ -1652,26 +2181,21 @@ class VoiceTranscribeGUI(QMainWindow):
         self.status_label.setText(msg)
         self.statusBar().showMessage(msg)
         self.batch_cancel = False
-        # Keep the progress bar visible briefly so the user sees 100%; it will
-        # be hidden when the list is cleared.
 
     def _cancel_batch(self):
-        """Request cancellation: in-flight workers finish, queued ones are skipped."""
-        if not (self.active_workers or self.batch_paths or self.active_diarize_workers):
+        if not (self.active_workers or self.batch_paths
+                or self.active_diarize_workers):
             return
         self.batch_cancel = True
-        # Mark all not-yet-started files as cancelled
         for p in self.batch_paths:
             self._set_file_item_status(p, "✗", "cancelled")
             self.batch_results[p] = ("err", "cancelled by user")
         self.batch_paths = []
-        self.statusBar().showMessage("Cancelling batch… (in-flight jobs will finish)")
+        self.statusBar().showMessage(
+            "Cancelling batch… (in-flight jobs will finish)")
         self._start_loading("Cancelling")
-        # If nothing is in flight, finalize now
         if not self.active_workers and not self.active_diarize_workers:
             self._finish_batch()
-
-    # --- per-file diarization within a batch ---
 
     def _start_file_diarize(self, path, segments):
         hf_token = get_hf_token()
@@ -1704,7 +2228,8 @@ class VoiceTranscribeGUI(QMainWindow):
         self._batch_advance()
 
     def _on_file_diarize_error(self, path, msg):
-        self._append_file_output(path, f"DIARIZATION ERROR: {msg}\n", None, is_error=True)
+        self._append_file_output(path, f"DIARIZATION ERROR: {msg}\n",
+                                 None, is_error=True)
         self._set_file_item_status(path, "✓", "done (diarize failed)")
         for w in list(self.active_diarize_workers):
             if w.audio_path == path:
@@ -1714,7 +2239,6 @@ class VoiceTranscribeGUI(QMainWindow):
         self._batch_advance()
 
     def _append_file_output(self, path, text, lang, is_error=False):
-        """Append a file's result block to the output, in arrival order."""
         name = os.path.basename(path)
         cursor = self.text_output.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -1727,348 +2251,8 @@ class VoiceTranscribeGUI(QMainWindow):
         self.text_output.setTextCursor(cursor)
 
     # ------------------------------------------------------------------
-    # Recording state machine
-    #   idle     -> [Record]  -> recording
-    #   recording-> [Stop]    -> stopped  (recording added to file list)
-    #   stopped  -> [New]     -> idle     (clears current recording)
-    #   stopped  -> [Resume]  -> recording (appends to existing WAV)
+    # Utility actions
     # ------------------------------------------------------------------
-
-    def _on_record_clicked(self):
-        """Single handler for the primary record button (cycles by state)."""
-        if self.recording_state == "recording":
-            self._stop_recording()
-        elif self.recording_state == "stopped":
-            # "New" — discard current recording and start fresh
-            self._reset_recording_state()
-            self._start_recording(resume=False)
-        else:  # idle
-            self._start_recording(resume=False)
-
-    def _start_recording(self, resume=False):
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        if resume and self.current_wav and os.path.exists(self.current_wav):
-            # Reuse the same path; RecordingThread will prepend prior audio
-            out_wav = self.current_wav
-            initial = self.current_wav
-        else:
-            out_wav = str(RECORDINGS_DIR / f"rec_{ts}.wav")
-            initial = None
-            self.current_wav = out_wav
-            self.current_mp3 = str(RECORDINGS_DIR / f"rec_{ts}.mp3")
-            self.realtime_text_parts = []
-            self.transcription_segments = []
-            self.last_transcribed_text = ""
-            self.recording_elapsed = 0.0
-            self.text_output.clear()
-
-        is_realtime = self.realtime_check.isChecked()
-        is_local = self.backend_combo.currentIndex() == 0
-
-        if is_realtime and is_local and not resume:
-            # Real-time streaming mode (no resume support for streaming)
-            self.recording_thread = RealtimeStreamThread(
-                output_wav=self.current_wav,
-                whisper_model=self.whisper_combo.currentText(),
-                translate=self.translate_check.isChecked(),
-                language=self.lang_combo.currentText(),
-                proxy=self.proxy_edit.text().strip(),
-            )
-            self.recording_thread.level_update.connect(self._on_level)
-            self.recording_thread.partial_text.connect(self._on_partial_text)
-            self.recording_thread.error.connect(self._on_recording_error)
-            self.recording_thread.finished_recording.connect(self._on_realtime_done)
-        else:
-            # Standard recording mode (supports resume)
-            self.recording_thread = RecordingThread(out_wav, initial_wav=initial)
-            self.recording_thread.level_update.connect(self._on_level)
-            self.recording_thread.error.connect(self._on_recording_error)
-
-        self.recording_thread.start()
-        self.recording_start_time = time.time()
-        self.recording_state = "recording"
-        self._apply_record_button_style()
-        self.resume_btn.setVisible(False)
-        mode = "real-time" if (is_realtime and is_local and not resume) else "standard"
-        if resume:
-            mode += " (resumed)"
-        self.statusBar().showMessage(f"Recording ({mode})... Click Stop to finish.")
-        self._update_timer()
-
-    def _resume_recording(self):
-        """Continue recording, appending to the existing WAV."""
-        if self.recording_state != "stopped":
-            return
-        # Standard mode only — real-time streaming can't resume
-        self._start_recording(resume=True)
-
-    def _stop_recording(self):
-        if self.recording_thread and self.recording_thread.isRunning():
-            self.recording_thread.stop()
-            self.recording_thread.wait(10000)
-        # Accumulate elapsed time (for resume continuity)
-        if self.recording_start_time:
-            self.recording_elapsed += time.time() - self.recording_start_time
-        self.recording_start_time = None
-        # _on_recording_stopped / _on_realtime_done handle the rest
-
-    def _reset_recording_state(self):
-        """Clear the current recording and return to idle."""
-        self.current_wav = None
-        self.current_mp3 = None
-        self.recording_elapsed = 0.0
-        self.recording_start_time = None
-        self.realtime_text_parts = []
-        self.transcription_segments = []
-        self.last_transcribed_text = ""
-        self.timer_label.setText("00:00")
-        self.level_bar.setValue(0)
-        self.recording_state = "idle"
-        self._apply_record_button_style()
-        self.resume_btn.setVisible(False)
-
-    def _apply_record_button_style(self):
-        s = self.recording_state
-        if s == "recording":
-            self.record_btn.setText("■  Stop")
-            self.record_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {self._GREEN}; color: white;
-                    font-size: 14px; font-weight: 600;
-                    border-radius: 8px; border: none;
-                }}
-                QPushButton:hover {{ background-color: {self._GREEN_HOVER}; }}
-            """)
-        elif s == "stopped":
-            self.record_btn.setText("●  New")
-            self.record_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {self._RED}; color: white;
-                    font-size: 14px; font-weight: 600;
-                    border-radius: 8px; border: none;
-                }}
-                QPushButton:hover {{ background-color: {self._RED_HOVER}; }}
-            """)
-        else:  # idle
-            self.record_btn.setText("●  Record")
-            self.record_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {self._RED}; color: white;
-                    font-size: 14px; font-weight: 600;
-                    border-radius: 8px; border: none;
-                }}
-                QPushButton:hover {{ background-color: {self._RED_HOVER}; }}
-            """)
-
-    def _update_timer(self):
-        if self.recording_start_time and self.recording_thread and self.recording_thread.isRunning():
-            elapsed = self.recording_elapsed + (time.time() - self.recording_start_time)
-            mins = int(elapsed // 60)
-            secs = int(elapsed % 60)
-            self.timer_label.setText(f"{mins:02d}:{secs:02d}")
-            QTimer.singleShot(200, self._update_timer)
-
-    def _on_level(self, level):
-        self.level_bar.setValue(int(min(level * 100 * 3, 100)))
-
-    def _on_partial_text(self, text):
-        """Called when real-time transcription produces new text."""
-        self.realtime_text_parts.append(text)
-        full_text = " ".join(self.realtime_text_parts)
-        self.text_output.setPlainText(full_text)
-        cursor = self.text_output.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        self.text_output.setTextCursor(cursor)
-        self.status_label.setText(f"Real-time: {len(self.realtime_text_parts)} chunks")
-
-    def _on_realtime_done(self, wav_path):
-        """Called when real-time recording finishes."""
-        self._on_recording_stopped()
-        # If diarization is enabled, run it on the full audio
-        if self.diarize_check.isChecked():
-            self._run_diarization_on_realtime()
-
-    def _on_recording_error(self, msg):
-        self.recording_state = "idle"
-        self._apply_record_button_style()
-        self.resume_btn.setVisible(False)
-        self.level_bar.setValue(0)
-        self.timer_label.setText("00:00")
-        self.recording_start_time = None
-        QMessageBox.critical(self, "Recording Error", msg)
-
-    def _on_recording_stopped(self):
-        """Called when a standard recording finishes (stop clicked)."""
-        self.recording_state = "stopped"
-        self._apply_record_button_style()
-        self.level_bar.setValue(0)
-        self.recording_start_time = None
-
-        if self.current_wav and os.path.exists(self.current_wav):
-            # Convert to MP3
-            self.status_label.setText("Converting to MP3…")
-            self._start_loading("Converting to MP3")
-            QApplication.processEvents()
-            if wav_to_mp3(self.current_wav, self.current_mp3):
-                self.status_label.setText(f"Saved: {os.path.basename(self.current_mp3)}")
-                self.statusBar().showMessage("Recording saved. Click Resume to continue, "
-                                             "New to discard, or Transcribe.")
-            else:
-                self.status_label.setText("MP3 conversion failed. WAV saved.")
-                self.current_mp3 = None
-            self._stop_loading()
-            # Show the Resume button (standard mode only)
-            is_realtime = self.realtime_check.isChecked()
-            is_local = self.backend_combo.currentIndex() == 0
-            if not (is_realtime and is_local):
-                self.resume_btn.setVisible(True)
-            # Auto-add the recording to the file list so the single
-            # "Transcribe" button handles it together with dropped files.
-            self._add_recording_to_file_list()
-
-    def _add_recording_to_file_list(self):
-        """Add the just-finished recording to the file list for transcription."""
-        audio = self.current_mp3 if (self.current_mp3 and os.path.exists(self.current_mp3)) else self.current_wav
-        if not audio or not os.path.exists(audio):
-            return
-        # Avoid duplicates
-        for i in range(self.files_list.count()):
-            if self.files_list.item(i).data(Qt.ItemDataRole.UserRole) == audio:
-                return
-        item = QListWidgetItem(f"🎙  {os.path.basename(audio)}")
-        item.setData(Qt.ItemDataRole.UserRole, audio)
-        item.setToolTip(audio)
-        self.files_list.addItem(item)
-        self.drop_hint.setVisible(False)
-        self.files_list.setVisible(True)
-        self.statusBar().showMessage("Recording added to list. Click Transcribe to process.")
-
-    def _transcribe(self):
-        """Transcribe the current recording (used by real-time diarization flow)."""
-        audio = self.current_mp3 if self.current_mp3 and os.path.exists(self.current_mp3) else self.current_wav
-        if not audio or not os.path.exists(audio):
-            QMessageBox.warning(self, "No Recording", "Please record something first.")
-            return
-
-        proxy = self.proxy_edit.text().strip()
-        is_local = self.backend_combo.currentIndex() == 0
-
-        if is_local:
-            self.transcribe_thread = LocalTranscribeThread(
-                audio_path=audio,
-                model_name=self.whisper_combo.currentText(),
-                translate=self.translate_check.isChecked(),
-                language=self.lang_combo.currentText(),
-                proxy=proxy,
-            )
-        else:
-            self.transcribe_thread = CloudTranscribeThread(
-                audio_path=audio,
-                model=self.stt_combo.currentText(),
-                language=self.lang_combo.currentText(),
-                proxy=proxy,
-            )
-
-        self.transcribe_thread.finished.connect(self._on_transcribe_done)
-        self.transcribe_thread.error.connect(self._on_transcribe_error)
-        self.transcribe_thread.progress.connect(self._on_transcribe_progress)
-        self._start_loading("Transcribing recording")
-        self.text_output.clear()
-        self.transcribe_thread.start()
-
-    def _on_transcribe_progress(self, msg):
-        self.status_label.setText(msg)
-        self.statusBar().showMessage(msg)
-        QApplication.processEvents()
-
-    def _on_transcribe_done(self, text, lang, segments):
-        self._stop_loading()
-        self.transcription_segments = segments
-        self.last_transcribed_text = text
-        self.text_output.setPlainText(text)
-        self.status_label.setText(f"Done (language: {lang})")
-        self.statusBar().showMessage("Transcription complete.")
-
-        # Log to history
-        audio = self.current_mp3 or self.current_wav
-        model = (f"local:{self.whisper_combo.currentText()}"
-                 if self.backend_combo.currentIndex() == 0
-                 else f"openrouter:{self.stt_combo.currentText()}")
-        self._log_history(audio, model, text)
-
-        # If diarization is enabled, run it now
-        if self.diarize_check.isChecked() and segments:
-            self._run_diarization(segments)
-
-    def _on_transcribe_error(self, msg):
-        self._stop_loading()
-        self.status_label.setText("Error")
-        QMessageBox.critical(self, "Transcription Error", msg)
-
-    def _run_diarization(self, segments):
-        """Run speaker diarization on the recorded audio."""
-        audio = self.current_mp3 if self.current_mp3 and os.path.exists(self.current_mp3) else self.current_wav
-        if not audio:
-            QMessageBox.warning(self, "No Audio", "No audio file to diarize.")
-            return
-
-        hf_token = get_hf_token()
-        if not hf_token:
-            QMessageBox.warning(self, "No HuggingFace Token",
-                "Speaker diarization needs a HuggingFace token.\n"
-                "Get one at https://huggingface.co/settings/tokens\n"
-                "Then save it with: echo 'hf_xxx' > ~/.config/voice_transcribe/hf_token.txt")
-            return
-
-        self.diarize_thread = DiarizationThread(
-            audio_path=audio,
-            segments=segments,
-            num_speakers=self.num_speakers_spin.value(),
-            proxy=self.proxy_edit.text().strip(),
-            hf_token=hf_token,
-        )
-        self.diarize_thread.finished.connect(self._on_diarize_done)
-        self.diarize_thread.error.connect(self._on_diarize_error)
-        self.diarize_thread.progress.connect(self._on_transcribe_progress)
-        self.status_label.setText("Running speaker diarization…")
-        self._start_loading("Diarizing")
-        self.diarize_thread.start()
-
-    def _run_diarization_on_realtime(self):
-        """After real-time recording, transcribe full audio for segments, then diarize."""
-        audio = self.current_mp3 if self.current_mp3 and os.path.exists(self.current_mp3) else self.current_wav
-        if not audio:
-            return
-
-        self.status_label.setText("Transcribing full audio for diarization...")
-        # First, do a full transcription to get proper segments with timestamps
-        self.transcribe_thread = LocalTranscribeThread(
-            audio_path=audio,
-            model_name=self.whisper_combo.currentText(),
-            translate=self.translate_check.isChecked(),
-            language=self.lang_combo.currentText(),
-            proxy=self.proxy_edit.text().strip(),
-        )
-        self.transcribe_thread.finished.connect(lambda text, lang, segs: self._run_diarization(segs))
-        self.transcribe_thread.error.connect(self._on_transcribe_error)
-        self.transcribe_thread.progress.connect(self._on_transcribe_progress)
-        self._start_loading("Transcribing for diarization")
-        self.transcribe_thread.start()
-
-    def _on_diarize_done(self, formatted_text):
-        self._stop_loading()
-        self.text_output.setPlainText(formatted_text)
-        self.status_label.setText("Diarization complete.")
-        self.statusBar().showMessage("Speaker diarization complete.")
-
-        # Update history
-        audio = self.current_mp3 or self.current_wav
-        self._log_history(audio, "diarization", formatted_text)
-
-    def _on_diarize_error(self, msg):
-        self._stop_loading()
-        self.status_label.setText("Diarization error")
-        QMessageBox.critical(self, "Diarization Error", msg)
 
     def _copy_text(self):
         text = self.text_output.toPlainText()
@@ -2121,11 +2305,11 @@ class VoiceTranscribeGUI(QMainWindow):
             "model": model,
             "text": text,
         }
-        with HISTORY_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-    def _load_settings(self):
-        self._on_backend_change()
+        try:
+            with HISTORY_FILE.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
     def closeEvent(self, event):
         if self.recording_thread and self.recording_thread.isRunning():
@@ -2135,7 +2319,8 @@ class VoiceTranscribeGUI(QMainWindow):
             self.transcribe_thread.wait(10000)
         if self.diarize_thread and self.diarize_thread.isRunning():
             self.diarize_thread.wait(10000)
-        # Stop any parallel batch workers
+        if self.mp3_thread and self.mp3_thread.isRunning():
+            self.mp3_thread.wait(10000)
         self.batch_cancel = True
         self.batch_paths = []
         for w in list(self.active_workers):
@@ -2145,11 +2330,84 @@ class VoiceTranscribeGUI(QMainWindow):
         event.accept()
 
 
+# ---------------------------------------------------------------------------
+# Entry point — force light theme
+# ---------------------------------------------------------------------------
+
+def _force_light_env():
+    """Disable KDE/GNOME dark theme integration BEFORE QApplication is created."""
+    # Disable KDE platform theme plugin (forces Breeze Dark palette)
+    os.environ["QT_QPA_PLATFORMTHEME"] = ""
+    # Tell Qt we want a light color scheme (Qt 6.5+ reads this)
+    os.environ["QT_QPA_PLATFORM"] = os.environ.get("QT_QPA_PLATFORM", "")
+    # Disable KDE color scheme detection
+    os.environ["KDE_FULL_SESSION"] = ""
+    # Force light mode for Qt6 color scheme detection
+    os.environ["QT_QPA_DISABLE_PLATFORMINTEGRATION"] = ""
+
+
+def _build_light_palette() -> QPalette:
+    """Build a comprehensive light palette covering ALL color roles/groups."""
+    p = QPalette()
+    white = QColor("#ffffff")
+    surface = QColor("#f6f7f9")
+    surface2 = QColor("#eef0f3")
+    text = QColor("#111827")
+    text_dim = QColor("#6b7280")
+    border = QColor("#e5e7eb")
+    accent = QColor("#2563eb")
+    accent_text = QColor("#ffffff")
+
+    # Active group
+    for group in [QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive,
+                  QPalette.ColorGroup.Disabled]:
+        p.setColor(group, QPalette.ColorRole.Window, white)
+        p.setColor(group, QPalette.ColorRole.WindowText, text)
+        p.setColor(group, QPalette.ColorRole.Base, white)
+        p.setColor(group, QPalette.ColorRole.AlternateBase, surface)
+        p.setColor(group, QPalette.ColorRole.Text, text)
+        p.setColor(group, QPalette.ColorRole.Button, white)
+        p.setColor(group, QPalette.ColorRole.ButtonText, text)
+        p.setColor(group, QPalette.ColorRole.Highlight, accent)
+        p.setColor(group, QPalette.ColorRole.HighlightedText, accent_text)
+        p.setColor(group, QPalette.ColorRole.ToolTipBase, text)
+        p.setColor(group, QPalette.ColorRole.ToolTipText, white)
+        p.setColor(group, QPalette.ColorRole.PlaceholderText, text_dim)
+        p.setColor(group, QPalette.ColorRole.BrightText, QColor("#dc2626"))
+        p.setColor(group, QPalette.ColorRole.Link, accent)
+        p.setColor(group, QPalette.ColorRole.LinkVisited, QColor("#7c3aed"))
+        # Light/Mid/Dark for 3D bevels
+        p.setColor(group, QPalette.ColorRole.Light, QColor("#ffffff"))
+        p.setColor(group, QPalette.ColorRole.Midlight, surface)
+        p.setColor(group, QPalette.ColorRole.Mid, surface2)
+        p.setColor(group, QPalette.ColorRole.Dark, border)
+        p.setColor(group, QPalette.ColorRole.Shadow, QColor("#9ca3af"))
+        # Shadow text for disabled
+        if group == QPalette.ColorGroup.Disabled:
+            p.setColor(group, QPalette.ColorRole.WindowText, text_dim)
+            p.setColor(group, QPalette.ColorRole.Text, text_dim)
+            p.setColor(group, QPalette.ColorRole.ButtonText, text_dim)
+
+    return p
+
+
 def main():
+    # MUST be called before QApplication is created
+    _force_light_env()
+
     app = QApplication(sys.argv)
     app.setApplicationName("Voice Transcribe")
 
-    icon_path = Path.home() / ".local/share/icons/hicolor/scalable/apps/voice-transcribe.svg"
+    # Force Fusion style (bypasses Breeze/Oxygen dark styles)
+    app.setStyle("Fusion")
+    # Apply comprehensive light palette to ALL color groups
+    app.setPalette(_build_light_palette())
+
+    # Also set the default palette for any widgets created later
+    QApplication.setPalette(_build_light_palette())
+
+    icon_path = (Path.home() /
+                 ".local/share/icons/hicolor/scalable/apps/voice-transcribe.svg")
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
 
